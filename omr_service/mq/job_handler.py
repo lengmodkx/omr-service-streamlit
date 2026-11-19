@@ -3,6 +3,7 @@
 Phase 4 (FastAPI 改造): 通过 OmrService（dict-based，与协议无关）调用核心识别/解析。
 """
 import logging
+import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -120,13 +121,46 @@ class BatchJobHandler:
             output_dir=cfg.crop_output_dir,
             base_url=cfg.crop_base_url,
         )
+        # 模板缓存重建锁：同一模板只让一个 worker 重建，避免并发任务同时下载模板图
+        self._rebuild_locks: Dict[int, threading.Lock] = {}
+        self._rebuild_lock_guard = threading.Lock()
 
     def _get_or_load_template(self, template_id: int) -> Optional[CachedTemplate]:
         tpl = self.template_store.get(template_id)
         if tpl is not None:
             return tpl
-        logger.warning("模板未找到: template_id=%s", template_id)
+        # 内存缓存缺失：OMR 重启 / 模板 TTL 过期 / 多实例部署（HTTP 解析落在别的实例）。
+        # 按解析模板时持久化到 Redis 的配置重建，避免整批任务以「模板未找到」永久失败。
+        tpl = self._rebuild_template(template_id)
+        if tpl is not None:
+            return tpl
+        logger.warning("模板未找到（且无持久化解析配置可重建）: template_id=%s", template_id)
         return None
+
+    def _rebuild_template(self, template_id: int) -> Optional[CachedTemplate]:
+        """按持久化解析配置重建模板缓存；没有配置或重建失败时返回 None。"""
+        rebuild = getattr(self.service, "rebuild_cached_template", None)
+        if rebuild is None:
+            return None
+        with self._rebuild_lock(template_id):
+            # 双检：等锁期间可能已被其它 worker 重建完成
+            tpl = self.template_store.get(template_id)
+            if tpl is not None:
+                return tpl
+            try:
+                if not rebuild(int(template_id)):
+                    return None
+            except Exception as exc:
+                logger.warning("[mq] 模板缓存重建失败: template_id=%s err=%s", template_id, exc)
+                return None
+            tpl = self.template_store.get(template_id)
+            if tpl is not None:
+                logger.info("[mq] 模板缓存已按持久化解析配置重建: template_id=%s", template_id)
+            return tpl
+
+    def _rebuild_lock(self, template_id: int) -> threading.Lock:
+        with self._rebuild_lock_guard:
+            return self._rebuild_locks.setdefault(int(template_id), threading.Lock())
 
     def _recognize_one(
         self,

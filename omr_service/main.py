@@ -48,6 +48,27 @@ def _setup_dependencies(settings: OmrSettings) -> tuple[OmrService, TaskRegistry
     from omr_service.engine.xfyun_ocr import build_xfyun_clients
     xfyun_doc, xfyun_hw = build_xfyun_clients(settings)
 
+    # 复用 Redis client（模板解析配置持久化 + 任务状态都用它，必须先建再构造 OmrService）
+    if settings.redis_enabled:
+        try:
+            from omr_service.mq.client import get_redis_client
+            redis_client = get_redis_client(settings)
+        except Exception as e:
+            logger.warning("Redis client init failed: %s, task_registry will be None", e)
+            redis_client = None
+    else:
+        redis_client = None
+
+    # 模板解析配置持久化：识别任务在内存缓存 miss（重启/TTL/多实例）时据此重建
+    template_spec_store = None
+    if redis_client is not None:
+        from omr_service.loader.template_spec_store import TemplateSpecStore
+        template_spec_store = TemplateSpecStore(
+            redis_client,
+            ttl_seconds=settings.template_spec_ttl_seconds,
+            key_prefix=settings.template_spec_key_prefix,
+        )
+
     service = OmrService(
         template_store=template_store,
         image_loader=image_loader,
@@ -59,25 +80,18 @@ def _setup_dependencies(settings: OmrSettings) -> tuple[OmrService, TaskRegistry
         ocr_confidence_threshold=settings.ocr_confidence_threshold,
         xfyun_doc=xfyun_doc,
         xfyun_hw=xfyun_hw,
+        template_spec_store=template_spec_store,
     )
-
-    # 复用 Redis client
-    if settings.redis_enabled:
-        try:
-            from omr_service.mq.client import get_redis_client
-            redis_client = get_redis_client(settings)
-        except Exception as e:
-            logger.warning("Redis client init failed: %s, task_registry will be None", e)
-            redis_client = None
-    else:
-        redis_client = None
 
     task_registry = TaskRegistry(
         redis_client=redis_client,
         hash_prefix=settings.redis_result_hash_prefix,
     )
 
-    return service, task_registry, {"template_store": template_store}
+    return service, task_registry, {
+        "template_store": template_store,
+        "template_spec_store": template_spec_store,
+    }
 
 
 def _start_consumer(settings: OmrSettings, service: OmrService, template_store=None):

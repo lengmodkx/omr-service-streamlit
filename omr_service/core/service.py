@@ -184,8 +184,11 @@ class OmrService:
         ocr_confidence_threshold: float = 0.3,
         xfyun_doc=None,
         xfyun_hw=None,
+        template_spec_store=None,
     ):
         self.template_store = template_store
+        # 模板解析配置的持久化存储（可为 None：Redis 未启用时退化为纯内存缓存）
+        self.template_spec_store = template_spec_store
         self.image_loader = image_loader
         self.worker_pool = worker_pool
         self.ocr_engine = ocr_engine
@@ -407,8 +410,14 @@ class OmrService:
                 results[idx] = {"field": region.get("field", ""), "value": "", "confidence": 0.0}
         return results
 
-    def parse_golden_template(self, request: dict[str, Any]) -> dict[str, Any]:
-        """同步模板解析. 返回 GoldenTemplateResult dict 并缓存模板上下文供后续识别."""
+    def parse_golden_template(self, request: dict[str, Any], *, with_preview: bool = True) -> dict[str, Any]:
+        """同步模板解析. 返回 GoldenTemplateResult dict 并缓存模板上下文供后续识别.
+
+        Args:
+            request: 解析请求（template_id / template_image_url / columns / 区域配置 / page_index）。
+            with_preview: 是否做「试识别预览」（个人信息 OCR + 主观题裁剪）。
+                识别链路的缓存重建只需要气泡与区域配置，关掉预览可显著加快重建速度。
+        """
         template_id = self._coerce_template_id(request.get("template_id"))
         template_url = request.get("template_image_url")
         # 归一化三类区域配置（兼容 MQ snake_case / Java 同步链路 question_start / camelCase）
@@ -463,9 +472,19 @@ class OmrService:
         except Exception as e:
             logger.error("模板缓存失败: %s", e)
 
+        # 持久化解析配置：识别任务在缓存缺失（重启 / TTL / 多实例）时据此重建缓存
+        self._persist_template_spec(
+            template_id=int(template_id),
+            page_index=current_page,
+            template_url=template_url,
+            columns=columns,
+            personal_info_regions=personal_info_regions,
+            subjective_regions=subjective_regions,
+        )
+
         # 个人信息示例 OCR(整块识别 + 行解析)
         personal_info_sample = []
-        if personal_info_regions:
+        if with_preview and personal_info_regions:
             try:
                 personal_info_sample = run_with_timeout(
                     lambda: self._recognize_personal_info(
@@ -481,7 +500,7 @@ class OmrService:
 
         # 主观题区域裁剪预览（单图场景 page_index 自动归一化，结果还原原始页码）
         subjective_crops = []
-        if subjective_regions:
+        if with_preview and subjective_regions:
             try:
                 namespace = f"template_{template_id}"
                 subjective_crops = run_with_timeout(
@@ -509,6 +528,56 @@ class OmrService:
             "elapsed_ms": int((time.monotonic() - t0) * 1000),
         }
         return result
+
+    def _persist_template_spec(
+        self,
+        *,
+        template_id: int,
+        page_index: int,
+        template_url: str,
+        columns: list,
+        personal_info_regions: list,
+        subjective_regions: list,
+    ) -> None:
+        """把本次解析配置写入 Redis，供缓存丢失时重建（失败不影响本次解析）。"""
+        store = self.template_spec_store
+        if store is None:
+            return
+        store.save(
+            int(template_id),
+            int(page_index),
+            {
+                "template_id": int(template_id),
+                "template_image_url": template_url,
+                "columns": columns,
+                "personal_info_region": personal_info_regions,
+                "subjective_regions": subjective_regions,
+                "page_index": int(page_index),
+            },
+        )
+
+    def rebuild_cached_template(self, template_id: int) -> bool:
+        """按持久化的解析配置重建模板缓存（OMR 重启 / 模板 TTL 过期 / 多实例部署场景）。
+
+        识别任务在内存缓存 miss 时调用：逐页重放 ``parse_golden_template``，
+        重新下载黄金模板图片并生成气泡网格，效果与当初 HTTP 解析一致。
+
+        Returns:
+            True 表示缓存已可用；False 表示没有持久化配置（调用方仍按「模板未找到」处理）。
+        """
+        store = self.template_spec_store
+        if store is None:
+            return False
+        template_id = self._coerce_template_id(template_id)
+        if self.template_store.get(template_id) is not None:
+            return True
+        pages = store.load_pages(template_id)
+        if not pages:
+            return False
+        logger.info("模板缓存缺失，按持久化解析配置重建: template_id=%s pages=%d", template_id, len(pages))
+        for spec in pages:
+            self.parse_golden_template(spec, with_preview=False)
+        return self.template_store.get(template_id) is not None
 
     def verify_recognition_rate(self, request: dict[str, Any]) -> dict[str, Any]:
         """暂未实现."""

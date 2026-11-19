@@ -272,6 +272,10 @@ class OmrSettings(BaseSettings):
 
     # OMR 内部
     template_ttl_seconds: int = 3600
+    # 模板解析配置（Redis）保留时长：内存缓存丢失时据此重建，默认 7 天。
+    # 0 表示不过期（不推荐：模板删除后配置会残留）。
+    template_spec_ttl_seconds: int = 7 * 24 * 3600
+    template_spec_key_prefix: str = "omr:template:spec"
     image_timeout: int = 30
     image_max_bytes: int = 50 * 1024 * 1024
     crop_output_dir: str = "./output"
