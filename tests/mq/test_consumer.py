@@ -68,10 +68,11 @@ class TestMqConsumer(unittest.TestCase):
         consumer._stop_event.set()
         pool.shutdown(wait=False)
 
-    def test_process_batch_does_not_ack_failed_jobs(self):
-        """失败任务不 ack，保留 pending 供重试"""
+    def test_process_batch_acks_failed_jobs_after_result_sent(self):
+        """业务失败也必须 ack：handler 已发送失败结果并按需重新入队重试副本，
+        原消息若留在 PEL 会被无限重放（曾导致同一任务每 2 秒产出一次失败结果）。"""
         consumer, pool = self._make_consumer(max_inflight=10, batch_size=2)
-        consumer._handler.handle_single_task.return_value = {"success": False}
+        consumer._handler.handle_single_task.return_value = {"success": False, "retrying": False}
         fake_redis = MagicMock()
         entries = [
             ("0-1", {"payload": '{"task_id":"t1"}'}),
@@ -80,8 +81,65 @@ class TestMqConsumer(unittest.TestCase):
         consumer._process_batch(fake_redis, entries)
 
         self.assertEqual(consumer._inflight, 0)
+        self.assertEqual(fake_redis.xack.call_count, 2)
+        self.assertEqual(fake_redis.xdel.call_count, 2)
+        consumer._stop_event.set()
+        pool.shutdown(wait=False)
+
+    def test_process_batch_does_not_ack_on_handler_exception(self):
+        """处理本身异常（未产生结果）时不 ack，保留 pending 供下一轮重试"""
+        consumer, pool = self._make_consumer(max_inflight=10, batch_size=1)
+        consumer._handler.handle_single_task.side_effect = RuntimeError("boom")
+        fake_redis = MagicMock()
+        consumer._process_batch(fake_redis, [("0-1", {"payload": '{"task_id":"t1"}'})])
+
         fake_redis.xack.assert_not_called()
         fake_redis.xdel.assert_not_called()
+        consumer._stop_event.set()
+        pool.shutdown(wait=False)
+
+    def test_process_batch_gives_up_after_repeated_handler_exceptions(self):
+        """同一条消息连续处理异常超过上限后放弃并 ack，避免 PEL 死循环"""
+        consumer, pool = self._make_consumer(max_inflight=10, batch_size=1)
+        consumer._handler.handle_single_task.side_effect = RuntimeError("boom")
+        fake_redis = MagicMock()
+        for _ in range(consumer._max_unhandled_attempts + 1):
+            consumer._process_batch(fake_redis, [("0-1", {"payload": '{"task_id":"t1"}'})])
+
+        # 达到上限前不 ack，超过上限后 ack 一次
+        self.assertEqual(fake_redis.xack.call_count, 1)
+        consumer._stop_event.set()
+        pool.shutdown(wait=False)
+
+    def test_process_pending_claims_idle_messages(self):
+        """PEL 遗留消息要用 XCLAIM 取回后重试（按消息 id 读只会读到它后面的消息）"""
+        consumer, pool = self._make_consumer(max_inflight=2, batch_size=2)
+        fake_redis = MagicMock()
+        fake_redis.xpending_range.return_value = [
+            {"message_id": "1-1", "time_since_delivered": 10000},
+        ]
+        fake_redis.xclaim.return_value = [("1-1", {"payload": '{"task_id":"t1"}'})]
+
+        consumer._process_pending(fake_redis)
+
+        fake_redis.xclaim.assert_called_once()
+        fake_redis.xreadgroup.assert_not_called()
+        # 处理完成（即使业务失败）也要 ack
+        self.assertEqual(fake_redis.xack.call_count, 1)
+        consumer._stop_event.set()
+        pool.shutdown(wait=False)
+
+    def test_process_pending_skips_fresh_messages(self):
+        """空闲未超过阈值（可能仍在处理）的消息不重复认领"""
+        consumer, pool = self._make_consumer(max_inflight=2, batch_size=2)
+        fake_redis = MagicMock()
+        fake_redis.xpending_range.return_value = [
+            {"message_id": "1-1", "time_since_delivered": 100},
+        ]
+
+        consumer._process_pending(fake_redis)
+
+        fake_redis.xclaim.assert_not_called()
         consumer._stop_event.set()
         pool.shutdown(wait=False)
 
