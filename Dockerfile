@@ -18,7 +18,7 @@ RUN pip install --no-cache-dir -r requirements.txt -i https://mirrors.aliyun.com
 COPY requirements-nacos.txt .
 COPY scripts/ ./scripts/
 RUN pip install --no-cache-dir --no-deps -r requirements-nacos.txt -i https://mirrors.aliyun.com/pypi/simple/ \
-    && pip install --no-cache-dir aiofiles aiohttp -i https://mirrors.aliyun.com/pypi/simple/ \
+    && pip install --no-cache-dir aiofiles aiohttp alibabacloud_kms20160120 alibabacloud_tea_openapi -i https://mirrors.aliyun.com/pypi/simple/ \
     && python scripts/patch_nacos_protobuf.py
 
 # opencv-python（paddleocr 依赖）运行期还需要 glib/图形库，放在 pip 层之后单独安装，
