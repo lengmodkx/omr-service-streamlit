@@ -13,6 +13,13 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt -i https://mirrors.aliyun.com/pypi/simple/
 
+# nacos-sdk-python：主依赖装的 protobuf 是 3.20.2（paddle 要求），SDK 需要更高版本，
+# 因此用 --no-deps 安装并打补丁去掉 protobuf 运行时版本校验（与本地 Windows 环境一致）
+COPY requirements-nacos.txt .
+COPY scripts/ ./scripts/
+RUN pip install --no-cache-dir --no-deps -r requirements-nacos.txt -i https://mirrors.aliyun.com/pypi/simple/ \
+    && python scripts/patch_nacos_protobuf.py
+
 # opencv-python（paddleocr 依赖）运行期还需要 glib/图形库，放在 pip 层之后单独安装，
 # 这样后续调整镜像不会让 pip 层缓存失效
 RUN apt-get update && apt-get install -y --no-install-recommends \
