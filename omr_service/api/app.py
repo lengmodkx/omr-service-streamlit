@@ -11,6 +11,7 @@ from fastapi import FastAPI, Request
 from omr_service.api.deps import register_dependencies
 from omr_service.api.errors import register_error_handlers
 from omr_service.api.routers import (
+    actuator,
     crops,
     health,
     ocr,
@@ -67,6 +68,7 @@ def create_app(
 
     # 路由
     app.include_router(health.router)
+    app.include_router(actuator.router)
     app.include_router(recognize.router)
     app.include_router(templates.router)
     app.include_router(tasks.router)
