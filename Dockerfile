@@ -27,4 +27,5 @@ EXPOSE 8080
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
     CMD curl -f http://localhost:8080/v1/health || exit 1
 
-ENTRYPOINT ["uvicorn", "omr_service.main:app", "--host", "0.0.0.0", "--port", "8080", "--workers", "1"]
+# app 在 main() 内部创建（uvicorn.run），不能用 "module:app" 形式启动
+ENTRYPOINT ["python", "-m", "omr_service.main"]
