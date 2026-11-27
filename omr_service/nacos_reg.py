@@ -86,6 +86,9 @@ class NacosRegistrator:
                 ip=self._instance_ip(),
                 port=self.settings.http_port,
                 metadata=metadata,
+                # 集群名必须与 Java 侧一致（默认 DEFAULT），否则 Spring Cloud Alibaba 的
+                # DiscoveryClient 按 clusterName=DEFAULT 过滤会把本实例过滤掉（Admin 监控看不到）
+                cluster_name=self.settings.nacos_cluster,
                 healthy=True,
                 enabled=True,
                 weight=1.0,
@@ -122,6 +125,7 @@ class NacosRegistrator:
                 group_name=self.settings.nacos_group,
                 ip=self._instance_ip(),
                 port=self.settings.http_port,
+                cluster_name=self.settings.nacos_cluster,
                 ephemeral=True,
             )
         )

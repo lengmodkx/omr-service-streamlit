@@ -235,6 +235,9 @@ class OmrSettings(BaseSettings):
     nacos_data_id: str = "omr-service.yaml"
     nacos_service_name: str = "omr-service"
     nacos_ip: str = ""
+    # 集群名：必须与 Java 侧一致（DEFAULT），否则 Spring Cloud Alibaba 的 DiscoveryClient
+    # 按 clusterName=DEFAULT 过滤会把本实例过滤掉（SBA/网关都发现不到）
+    nacos_cluster: str = "DEFAULT"
 
     # Redis
     redis_enabled: bool = True
