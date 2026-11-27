@@ -13,6 +13,12 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt -i https://mirrors.aliyun.com/pypi/simple/
 
+# opencv-python（paddleocr 依赖）运行期还需要 glib/图形库，放在 pip 层之后单独安装，
+# 这样后续调整镜像不会让 pip 层缓存失效
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    libglib2.0-0 libsm6 libxext6 libxrender1 libxcb1 \
+    && rm -rf /var/lib/apt/lists/*
+
 COPY omr_service/ ./omr_service/
 COPY .env.example .env.example
 
