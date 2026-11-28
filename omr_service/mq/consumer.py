@@ -314,6 +314,9 @@ def start_consumer_thread(
     cfg.redis_port = settings.redis_port
     cfg.redis_db = settings.redis_db
     cfg.redis_password = settings.redis_password
+    # Sentinel 高可用：主从切换后消费者必须能自动跟随新主库，否则会写只读副本报 ReadOnlyError
+    cfg.redis_sentinel_master = getattr(settings, "redis_sentinel_master", "") or ""
+    cfg.redis_sentinel_nodes = getattr(settings, "redis_sentinel_nodes", "") or ""
     cfg.redis_job_stream = settings.redis_stream_job
     cfg.redis_consumer_group = settings.redis_consumer_group
     cfg.redis_consumer_name = settings.redis_consumer_name
