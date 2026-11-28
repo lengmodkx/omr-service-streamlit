@@ -51,6 +51,8 @@ class OmrConfig:
     redis_password: Optional[str] = None
     redis_sentinel_master: str = ""
     redis_sentinel_nodes: str = ""
+    # 哨兵节点自身密码（哨兵启用 requirepass 时配置；与数据节点密码分开）
+    redis_sentinel_password: str = ""
     redis_db: int = 1
     redis_timeout: int = 10
     redis_ssl: bool = False
@@ -157,6 +159,9 @@ class OmrConfig:
             redis_ssl=_get("redis.ssl", "REDIS_SSL", False, lambda x: str(x).lower() in ("true", "1", "yes")),
             redis_job_stream=_get("redis.job_stream", "REDIS_JOB_STREAM", "omr:batch:job"),
             redis_result_stream=_get("redis.result_stream", "REDIS_RESULT_STREAM", "omr:batch:result"),
+            redis_sentinel_master=_get("redis.sentinel_master", "REDIS_SENTINEL_MASTER", ""),
+            redis_sentinel_nodes=_get("redis.sentinel_nodes", "REDIS_SENTINEL_NODES", ""),
+            redis_sentinel_password=_get("redis.sentinel_password", "REDIS_SENTINEL_PASSWORD", ""),
             redis_consumer_group=_get("redis.consumer_group", "REDIS_CONSUMER_GROUP", "omr-service"),
             redis_consumer_name=_get("redis.consumer_name", "REDIS_CONSUMER_NAME", "consumer-1"),
             image_timeout=_get("image_timeout", "OMR_IMAGE_TIMEOUT", 30, int),
@@ -250,6 +255,8 @@ class OmrSettings(BaseSettings):
     # Redis Sentinel 高可用：两者都配置时走哨兵模式（生产环境），否则回退直连 host:port
     redis_sentinel_master: str = ""
     redis_sentinel_nodes: str = ""
+    # 哨兵节点自身密码（哨兵启用 requirepass 时配置，默认空）
+    redis_sentinel_password: str = ""
     redis_stream_job: str = "omr:batch:job"
     redis_stream_result: str = "omr:batch:result"
     redis_result_hash_prefix: str = "omr:batch:result:hash"
