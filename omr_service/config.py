@@ -49,6 +49,8 @@ class OmrConfig:
     redis_host: str = "127.0.0.1"
     redis_port: int = 6379
     redis_password: Optional[str] = None
+    redis_sentinel_master: str = ""
+    redis_sentinel_nodes: str = ""
     redis_db: int = 1
     redis_timeout: int = 10
     redis_ssl: bool = False
@@ -245,6 +247,9 @@ class OmrSettings(BaseSettings):
     redis_port: int = 6379
     redis_db: int = 1
     redis_password: str = ""
+    # Redis Sentinel 高可用：两者都配置时走哨兵模式（生产环境），否则回退直连 host:port
+    redis_sentinel_master: str = ""
+    redis_sentinel_nodes: str = ""
     redis_stream_job: str = "omr:batch:job"
     redis_stream_result: str = "omr:batch:result"
     redis_result_hash_prefix: str = "omr:batch:result:hash"
