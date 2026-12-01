@@ -7,9 +7,10 @@ when:
 
 steps:
   deploy:
-    image: alpine:3.20
+    # 改用本地已缓存的 maven 镜像（自带 ssh），无需 apk add：
+    # 生产出网按 IP 白名单放行，dl-cdn.alpinelinux.org（CDN）不可达，apk 必然失败。
+    image: maven:3.9-eclipse-temurin-21
     commands:
-      - apk add --no-cache openssh-client
       - install -m 600 /keys/id_ed25519 /tmp/k
       - |
         ssh -i /tmp/k -o StrictHostKeyChecking=no -o BatchMode=yes root@192.168.3.207 '
