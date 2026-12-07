@@ -1,5 +1,12 @@
-# 锡盟阅卷系统 · OMR 识别服务构建与部署（S04）
-# 流程：CI 通过 SSH 到 S04 宿主 → git pull → docker build → compose 重建 → 健康检查
+# 锡盟阅卷系统 · OMR 识别服务构建与部署（S04 主实例 + S02 副本）
+#
+# 流程：CI 通过 SSH 到 S04 宿主
+#   1) git pull → docker build → 用仓库 compose 重建 S04 主实例（8080）→ 健康检查
+#   2) 调用 deploy/deploy-s02.sh：同步 compose + docker save|gzip|ssh docker load →
+#      重建 S02 副本（18080）→ 健康检查
+#
+# 为什么两套都要发：Java 端按服务发现轮询两套 OMR，任一实例镜像/代码落后都会
+# 造成「时好时坏」或整批失败（2026-12-07 多页模板页数判断不一致事故即 S02 落后 + 缓存缺陷）。
 when:
   - event: push
     branch: [feat/ai0-ai-infra, main]
@@ -19,17 +26,28 @@ steps:
           git pull --ff-only
           echo "== 构建镜像 =="
           docker build -q -t omr-service:v1 .
-          echo "== 重建容器 =="
+          echo "== 用仓库 compose 重建 S04 容器 =="
+          cp deploy/s04/docker-compose.yml /opt/xm/omr-stack/docker-compose.yml
           cd /opt/xm/omr-stack
           docker compose up -d --force-recreate
-          echo "== 健康检查 =="
+          echo "== S04 健康检查 =="
+          ok=0
           for i in $(seq 1 36); do
             code=$(curl -s -o /dev/null -w "%{http_code}" http://127.0.0.1:8080/v1/health 2>/dev/null || true)
-            if [ "$code" = "200" ]; then echo "OMR healthy ($(curl -s http://127.0.0.1:8080/v1/health))"; exit 0; fi
+            if [ "$code" = "200" ]; then
+              echo "S04 OMR healthy ($(curl -s http://127.0.0.1:8080/v1/health))"
+              ok=1
+              break
+            fi
             echo "  等待中... ($code)"
             sleep 5
           done
-          echo "OMR 健康检查超时" >&2
-          docker logs --tail 30 xm-omr >&2
-          exit 1
+          if [ "$ok" != "1" ]; then
+            echo "S04 OMR 健康检查超时" >&2
+            docker logs --tail 30 xm-omr >&2
+            exit 1
+          fi
+          echo "== 部署 S02 副本（同步镜像 + compose + 重建 + 健康检查）=="
+          cd /opt/xm/omr-src
+          bash deploy/deploy-s02.sh
         '

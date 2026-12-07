@@ -1,5 +1,10 @@
 # OMR Python Service Dependencies
 #
+# 注意：PaddleOCR 2.7.3 依赖 pkg_resources（setuptools 提供）。
+# 生产镜像在 Dockerfile 里单独 `pip install "setuptools>=68"`（不写在这里，
+# 以免每次调整都触发 paddle 重型依赖层重建）；本地 venv 若报
+# "No module named 'setuptools'" 请手动 pip install setuptools。
+#
 # Windows install guide (see README.md for details):
 #   pip install -r requirements.txt
 #   pip install --no-deps -r requirements-nacos.txt
