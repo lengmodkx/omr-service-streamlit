@@ -11,6 +11,10 @@ services:
     restart: unless-stopped
     ports:
       - "8080:8080"
+    # 生产无外网 DNS：模板图走内网 nginx（2026-12-07）
+    extra_hosts:
+      - "exam.xmsgkt.org.cn:192.168.3.214"
+      - "h5.xmsgkt.org.cn:192.168.3.214"
     env_file:
       - .env
     volumes:

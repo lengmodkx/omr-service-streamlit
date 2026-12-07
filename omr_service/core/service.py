@@ -214,6 +214,12 @@ class OmrService:
         template_id = self._coerce_template_id(template_id)
         images = self._load_images(scan_urls)
         cached = self.template_store.get(template_id)
+        # 多实例部署时 HTTP 解析可能落在别的实例，或只解析了部分页：
+        # 缓存缺失/页数不全时按 Redis 里的持久化解析配置补页，避免整批「模板未找到」。
+        spec_pages = self.spec_page_count(template_id)
+        if cached is None or self.cached_page_count(template_id) < spec_pages:
+            self.rebuild_cached_template(template_id, spec_pages or None)
+            cached = self.template_store.get(template_id)
         if cached is None:
             raise TemplateNotFoundError(template_id)
 
@@ -556,11 +562,36 @@ class OmrService:
             },
         )
 
-    def rebuild_cached_template(self, template_id: int) -> bool:
-        """按持久化的解析配置重建模板缓存（OMR 重启 / 模板 TTL 过期 / 多实例部署场景）。
+    def cached_page_count(self, template_id) -> int:
+        """当前进程内缓存已包含的模板页数（多页模板用于判断缓存是否完整）。"""
+        tid = self._coerce_template_id(template_id)
+        cached = self.template_store.get(tid) if tid is not None else None
+        return len(getattr(cached, "page_images", None) or {}) if cached is not None else 0
 
-        识别任务在内存缓存 miss 时调用：逐页重放 ``parse_golden_template``，
-        重新下载黄金模板图片并生成气泡网格，效果与当初 HTTP 解析一致。
+    def spec_page_count(self, template_id) -> int:
+        """Redis 持久化解析配置里的模板页数（0 表示没有持久化配置）。"""
+        store = self.template_spec_store
+        if store is None:
+            return 0
+        tid = self._coerce_template_id(template_id)
+        if tid is None:
+            return 0
+        try:
+            return len(store.load_pages(tid) or [])
+        except Exception as exc:  # 持久化层异常不能影响识别主流程
+            logger.warning("读取模板持久化解析配置失败: template_id=%s err=%s", tid, exc)
+            return 0
+
+    def rebuild_cached_template(self, template_id: int, required_pages: int | None = None) -> bool:
+        """按持久化的解析配置重建/补全模板缓存（OMR 重启 / TTL 过期 / 多实例部署）。
+
+        识别任务在缓存 miss 或「缓存页数 < 持久化页数」时调用：逐页重放
+        ``parse_golden_template``（已缓存的页跳过），重新下载黄金模板图片并生成气泡网格，
+        合并进进程内缓存，效果与当初 HTTP 解析一致。
+
+        Args:
+            template_id: 模板 ID
+            required_pages: 期望页数；缺省时以持久化配置的页数为准
 
         Returns:
             True 表示缓存已可用；False 表示没有持久化配置（调用方仍按「模板未找到」处理）。
@@ -569,13 +600,28 @@ class OmrService:
         if store is None:
             return False
         template_id = self._coerce_template_id(template_id)
-        if self.template_store.get(template_id) is not None:
+        if template_id is None:
+            return False
+        cached = self.template_store.get(template_id)
+        if cached is not None and required_pages is None:
+            # 兼容旧行为：不指定页数要求时，缓存存在即视为可用（页数完整性由调用方判断）
             return True
         pages = store.load_pages(template_id)
         if not pages:
             return False
-        logger.info("模板缓存缺失，按持久化解析配置重建: template_id=%s pages=%d", template_id, len(pages))
-        for spec in pages:
+        cached_pages = set(getattr(cached, "page_images", None) or {})
+        missing = [
+            spec for spec in pages
+            if _as_int(spec.get("page_index", 0)) not in cached_pages
+        ]
+        need_pages = required_pages if required_pages is not None else len(pages)
+        if not missing and len(cached_pages) >= need_pages:
+            return True
+        logger.info(
+            "模板缓存不完整，按持久化解析配置补页: template_id=%s cached=%d missing=%d total=%d",
+            template_id, len(cached_pages), len(missing), len(pages),
+        )
+        for spec in (missing or pages):
             self.parse_golden_template(spec, with_preview=False)
         return self.template_store.get(template_id) is not None
 

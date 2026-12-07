@@ -127,28 +127,47 @@ class BatchJobHandler:
 
     def _get_or_load_template(self, template_id: int) -> Optional[CachedTemplate]:
         tpl = self.template_store.get(template_id)
+        # 多实例部署时 HTTP 预热可能分散到不同实例，单实例缓存里页数不全；
+        # 只要缓存页数 < 持久化配置页数，就按配置补页，避免多页模板被误判成单页。
+        spec_pages = 0
+        counter = getattr(self.service, "spec_page_count", None)
+        if counter is not None:
+            try:
+                spec_pages = int(counter(template_id) or 0)
+            except Exception as exc:  # noqa: BLE001 - 计数失败不影响主流程
+                logger.warning("[mq] 读取模板持久化页数失败: template_id=%s err=%s", template_id, exc)
         if tpl is not None:
-            return tpl
-        # 内存缓存缺失：OMR 重启 / 模板 TTL 过期 / 多实例部署（HTTP 解析落在别的实例）。
-        # 按解析模板时持久化到 Redis 的配置重建，避免整批任务以「模板未找到」永久失败。
-        tpl = self._rebuild_template(template_id)
+            cached_pages = len(getattr(tpl, "page_images", None) or {})
+            if spec_pages == 0 or cached_pages >= spec_pages:
+                return tpl
+            logger.info(
+                "[mq] 模板缓存页数不足，触发补页: template_id=%s cached=%d spec=%d",
+                template_id, cached_pages, spec_pages,
+            )
+        # 内存缓存缺失或页数不全：OMR 重启 / 模板 TTL 过期 / 多实例部署（HTTP 预热落在别的实例）。
+        # 按解析模板时持久化到 Redis 的配置重建/补页，避免整批任务以「模板未找到」永久失败。
+        tpl = self._rebuild_template(template_id, spec_pages)
         if tpl is not None:
             return tpl
         logger.warning("模板未找到（且无持久化解析配置可重建）: template_id=%s", template_id)
         return None
 
-    def _rebuild_template(self, template_id: int) -> Optional[CachedTemplate]:
-        """按持久化解析配置重建模板缓存；没有配置或重建失败时返回 None。"""
+    def _rebuild_template(self, template_id: int, required_pages: int = 0) -> Optional[CachedTemplate]:
+        """按持久化解析配置重建/补全模板缓存；没有配置或重建失败时返回 None。"""
         rebuild = getattr(self.service, "rebuild_cached_template", None)
         if rebuild is None:
             return None
         with self._rebuild_lock(template_id):
-            # 双检：等锁期间可能已被其它 worker 重建完成
+            # 双检：等锁期间可能已被其它 worker 重建完成（页数齐才算完成，页数不全继续补页）
             tpl = self.template_store.get(template_id)
             if tpl is not None:
-                return tpl
+                cached_pages = len(getattr(tpl, "page_images", None) or {})
+                if required_pages == 0 or cached_pages >= required_pages:
+                    return tpl
             try:
-                if not rebuild(int(template_id)):
+                # 兼容旧签名：没有页数要求时按原方式单参调用
+                ok = rebuild(int(template_id), required_pages) if required_pages else rebuild(int(template_id))
+                if not ok:
                     return None
             except Exception as exc:
                 logger.warning("[mq] 模板缓存重建失败: template_id=%s err=%s", template_id, exc)

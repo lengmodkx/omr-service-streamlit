@@ -162,6 +162,7 @@ class TestTemplateCacheRebuild(unittest.TestCase):
         # 第一次 get 未命中；等锁后的二次检查仍未命中；重建完成后命中
         handler.template_store.get.side_effect = [None, None, cached]
         handler.service = MagicMock()
+        handler.service.spec_page_count.return_value = 0
         handler.service.rebuild_cached_template.return_value = True
 
         self.assertIs(handler._get_or_load_template(7), cached)
