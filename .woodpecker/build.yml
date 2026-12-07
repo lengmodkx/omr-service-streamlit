@@ -24,7 +24,7 @@ steps:
           set -e
           cd /opt/xm/omr-src
           # 清理历史遗留的未跟踪 deploy/ 文件与本地改动（曾因 git pull 冲突导致流水线失败）
-          git clean -fd deploy >/dev/null 2>&1 || true
+          git clean -fd deploy models >/dev/null 2>&1 || true
           git checkout -- . >/dev/null 2>&1 || true
           git pull --ff-only
           echo "== 构建镜像 =="

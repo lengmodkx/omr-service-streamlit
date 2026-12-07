@@ -5,6 +5,7 @@
 """
 
 import logging
+import os
 import re
 import threading
 from typing import Any, Dict, List, Optional, Tuple
@@ -15,6 +16,27 @@ import cv2
 import numpy as np
 
 logger = logging.getLogger(__name__)
+
+# 镜像内置 PaddleOCR 模型根目录（Dockerfile COPY models/ 到这里）。
+# 生产环境无外网 DNS，PaddleOCR 默认在首次识别时联网下载模型必然失败，
+# 因此镜像内预置 det/rec/cls 三个 PP-OCRv4 模型并在初始化时显式指定目录。
+PADDLE_MODEL_ROOT = os.getenv("OMR_PADDLE_MODEL_ROOT", "/app/models/paddleocr")
+
+_MODEL_DIR_KEYS = (
+    ("det_model_dir", "det"),
+    ("rec_model_dir", "rec"),
+    ("cls_model_dir", "cls"),
+)
+
+
+def local_model_dirs() -> Dict[str, str]:
+    """返回镜像内置模型目录（缺失或未打全时返回空 dict，回退默认联网下载逻辑）。"""
+    dirs: Dict[str, str] = {}
+    for key, sub in _MODEL_DIR_KEYS:
+        path = os.path.join(PADDLE_MODEL_ROOT, sub)
+        if os.path.isfile(os.path.join(path, "inference.pdmodel")):
+            dirs[key] = path
+    return dirs if len(dirs) == len(_MODEL_DIR_KEYS) else {}
 
 # 「条码标签区」字段标识（框题管理中单独框选印刷标签条，与前端/Java 约定一致）
 BARCODE_LABEL_FIELD = "barcode_label"
@@ -106,12 +128,22 @@ class PersonalInfoOcr:
         try:
             from paddleocr import PaddleOCR
 
-            self._ocr_engine = PaddleOCR(
+            kwargs: Dict[str, Any] = dict(
                 use_angle_cls=True,
                 lang="ch",
                 show_log=False,
                 enable_mkldnn=False,
             )
+            model_dirs = local_model_dirs()
+            if model_dirs:
+                kwargs.update(model_dirs)
+                logger.info("PaddleOCR 使用镜像内置模型: %s", PADDLE_MODEL_ROOT)
+            else:
+                logger.warning(
+                    "未找到内置 OCR 模型(%s)，将尝试联网下载；生产无外网 DNS 时会失败",
+                    PADDLE_MODEL_ROOT,
+                )
+            self._ocr_engine = PaddleOCR(**kwargs)
             logger.info("PaddleOCR 初始化成功")
         except Exception as e:
             logger.warning("PaddleOCR 初始化失败，个人信息 OCR 将不可用: %s", e)

@@ -13,10 +13,11 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt -i https://pypi.tuna.tsinghua.edu.cn/simple
 
-# PaddleOCR 2.7.3 仍依赖 pkg_resources（由 setuptools 提供），python:3.12-slim 的 pip 不再自带；
+# PaddleOCR 2.7.3 仍依赖 pkg_resources：python:3.12-slim 的 pip 不再自带 setuptools，
+# 且新版 setuptools(>=81) 已移除 pkg_resources，因此固定到 79.0.1。
 # 缺失时启动日志报 "PaddleOCR 初始化失败: No module named 'setuptools'"（个人信息 OCR 不可用）。
 # 单独一层安装，避免每次改 Dockerfile 都触发上面的重型依赖层重建。
-RUN pip install --no-cache-dir "setuptools>=68" -i https://pypi.tuna.tsinghua.edu.cn/simple
+RUN pip install --no-cache-dir "setuptools==79.0.1" -i https://pypi.tuna.tsinghua.edu.cn/simple
 
 # nacos-sdk-python：主依赖装的 protobuf 是 3.20.2（paddle 要求），SDK 需要更高版本，
 # 因此用 --no-deps 安装并打补丁去掉 protobuf 运行时版本校验（与本地 Windows 环境一致）
@@ -31,6 +32,9 @@ RUN pip install --no-cache-dir --no-deps -r requirements-nacos.txt -i https://py
 RUN apt-get update && apt-get install -y --no-install-recommends \
     libglib2.0-0 libsm6 libxext6 libxrender1 libxcb1 \
     && rm -rf /var/lib/apt/lists/*
+
+# 内置 PaddleOCR 模型（det/rec/cls），生产无外网 DNS 不能运行期下载
+COPY models/ /app/models/
 
 COPY omr_service/ ./omr_service/
 COPY .env.example .env.example
