@@ -23,8 +23,9 @@ steps:
         ssh -i /tmp/k -o StrictHostKeyChecking=no -o BatchMode=yes root@192.168.3.207 '
           set -e
           cd /opt/xm/omr-src
-          # 清理历史遗留的未跟踪 deploy/ 文件（曾因 git pull 与之冲突导致流水线失败）
+          # 清理历史遗留的未跟踪 deploy/ 文件与本地改动（曾因 git pull 冲突导致流水线失败）
           git clean -fd deploy >/dev/null 2>&1 || true
+          git checkout -- . >/dev/null 2>&1 || true
           git pull --ff-only
           echo "== 构建镜像 =="
           docker build -q -t omr-service:v1 .
