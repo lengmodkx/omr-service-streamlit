@@ -1,0 +1,32 @@
+# S06 OMR 第三副本（192.168.3.140:8080）—— CI/OMR 扩展节点
+#
+# 说明：
+# - 镜像由 S04 `docker save | gzip | ssh docker load` 内网推送（生产无内网 registry）；
+# - 必须保留 extra_hosts：生产无外网 DNS，模板图/裁切图走内网 nginx（S01 192.168.3.214）；
+# - Nacos 注册 IP 走 OMR_NACOS_IP=192.168.3.140（.env 内配置），Java 侧按服务发现轮询。
+
+services:
+  omr-service:
+    image: omr-service:v1
+    container_name: xm-omr
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    # 生产无外网 DNS：自有域名走内网 nginx（2026-12-07）
+    extra_hosts:
+      - "exam.xmsgkt.org.cn:192.168.3.214"
+      - "h5.xmsgkt.org.cn:192.168.3.214"
+    env_file:
+      - .env
+    volumes:
+      - /data/omr/output:/app/output
+    mem_limit: 8g
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8080/v1/health || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 90s
+    logging:
+      driver: json-file
+      options: { max-size: "50m", max-file: "3" }
