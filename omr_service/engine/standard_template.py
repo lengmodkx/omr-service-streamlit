@@ -18,6 +18,9 @@ class StandardTemplate:
 
         for cfg in column_configs:
             col_bubbles = self._generate_grid(cfg)
+            if image is not None and cfg.get("option_axis", "x") == "y":
+                # 竖排选项：题号列沿 x 轴。先按模板图墨迹投影定位真实气泡列，再做局部校准
+                self._refine_option_axis_y_columns(image, cfg, col_bubbles)
             self.bubbles.extend(col_bubbles)
 
         if image is not None:
@@ -190,6 +193,68 @@ class StandardTemplate:
                 if abs(new_x - b["x"]) <= 3:
                     b["x"] = new_x
                 b["y"] = new_y
+
+    @staticmethod
+    def _refine_option_axis_y_columns(image: np.ndarray, cfg: Dict, bubbles: List[Dict]) -> None:
+        """竖排选项（option_axis=y）题号列自动定位：按模板图墨迹投影找真实气泡列中心。
+
+        背景（2026-12-16）：旧逻辑把用户框选区域按 num_q 均匀切分作为题号列。老师画框常有留白
+        （例如框 x=642..747 宽105，实际三列气泡中心约666/687/708），均匀切分得到659/694/729，
+        最后一列 Q11 预测位置偏离真实气泡20px以上，局部校准（题目轴仅±2px）无法拉回，
+        出现 Q11漏识/错识及前端气泡框位置不对。
+
+        这里在局部校准前，先对模板图框内做垂直方向暗度投影：每一列气泡（含印刷轮廓及可能填涂）
+        形成一条连续暗带；排除实心长边框线后，取最接近 num_q 的暗带中心作为列坐标。
+        仅当检测到的暗带数恰好等于 num_q 时覆盖初始位置，否则保留均匀切分回退，兼容浅色模板/其他卡型。
+        """
+        gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY) if len(image.shape) == 3 else image
+        h, w = gray.shape[:2]
+        x1 = max(0, int(cfg["x1"]))
+        y1 = max(0, int(cfg["y1"]))
+        x2 = min(w, int(cfg["x2"]))
+        y2 = min(h, int(cfg["y2"]))
+        num_q = int(cfg.get("num_q", 0) or 0)
+        num_options = int(cfg.get("num_options", 4) or 4)
+        if x2 <= x1 or y2 <= y1 or num_q <= 0 or num_options <= 0 or not bubbles:
+            return
+        roi = gray[y1:y2, x1:x2].astype(np.float32)
+        # 纸面约235~255；用235为基线累积暗度，投影到 x 轴后每条气泡列呈连续暗带
+        dark = np.clip(235.0 - roi, 0.0, None)
+        projection = dark.mean(axis=0)
+        active = projection > 8.0
+        runs = []
+        start = None
+        for idx, flag in enumerate(active):
+            if flag and start is None:
+                start = idx
+            elif not flag and start is not None:
+                runs.append((start, idx - 1))
+                start = None
+        if start is not None:
+            runs.append((start, len(active) - 1))
+
+        col_w = (cfg["x2"] - cfg["x1"]) / num_q
+        expected_bubble_w = max(8, int(col_w * 0.5))
+        min_run_width = max(4, int(round(expected_bubble_w * 0.35)))
+        centers = []
+        for run_start, run_end in runs:
+            run_width = run_end - run_start + 1
+            peak = float(projection[run_start:run_end + 1].max())
+            # 排除长竖边框线：覆盖整列、平均暗度极高且通常很窄；气泡列的投影均值约 20~65
+            if run_width < min_run_width or peak > 120.0:
+                continue
+            centers.append(x1 + (run_start + run_end) / 2.0)
+        if len(centers) != num_q:
+            return
+        centers.sort()
+        start_q = int(cfg["start_q"])
+        reverse_q = bool(cfg.get("reverse_q", False))
+        for b in bubbles:
+            qi = int(b["q"]) - start_q
+            if qi < 0 or qi >= num_q:
+                continue
+            col_idx = (num_q - 1 - qi) if reverse_q else qi
+            b["x"] = int(round(centers[col_idx]))
 
     @staticmethod
     def _sample_bubble(blurred: np.ndarray, bx: int, by: int,
