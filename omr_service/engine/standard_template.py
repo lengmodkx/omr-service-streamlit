@@ -350,36 +350,46 @@ class StandardTemplate:
 
         定位块是整张卡上面积最大、最靠近四角的实心黑块；比 SIFT 文字特征稳定得多，
         不会因为题干文字重复而估出退化单应。
+
+        2026-12-16 加固：
+        - 不再用固定阈值 80：部分空白模板/浅色扫描的定位块灰度在 80~160，固定阈值会漏检
+          某一个角（常见左下角与边框粘连/偏浅），导致参考图返回 None，整条单应校正链路被跳过；
+        - 按多个阈值重试，要求候选是实心近方形（填充率 >= 0.6，排除手写文字/边框线）；
+        - 每个角取「离角点最近」的实心块而不是面积最大：手写演算的大块墨迹可能比定位块更大，
+          原先按面积会把右上角的手写块误当定位块，得到错误的单应矩阵。
         """
         h, w = gray.shape[:2]
-        _, binary = cv2.threshold(gray, 80, 255, cv2.THRESH_BINARY_INV)
-        contours, _ = cv2.findContours(binary, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-        candidates = []
-        for contour in contours:
-            x, y, cw, ch = cv2.boundingRect(contour)
-            area = cv2.contourArea(contour)
-            if area < 100 or area > 20000:
-                continue
-            if not (0.5 <= cw / max(ch, 1) <= 2.0):
-                continue
-            candidates.append((x + cw / 2, y + ch / 2, area))
-        if len(candidates) < 4:
-            return None
 
-        def nearest(predicate):
-            pool = [c for c in candidates if predicate(c[0], c[1])]
+        def nearest(pool, corner_x, corner_y):
             if not pool:
                 return None
-            # 取靠近角点且面积较大的候选
-            return max(pool, key=lambda c: c[2])[:2]
+            # 真实定位块就在四角边缘；取欧氏距离最近的实心块，避免被较大手写墨迹吸走
+            return min(pool, key=lambda c: (c[0] - corner_x) ** 2 + (c[1] - corner_y) ** 2)[:2]
 
-        tl = nearest(lambda x, y: x < w * 0.15 and y < h * 0.15)
-        tr = nearest(lambda x, y: x > w * 0.85 and y < h * 0.15)
-        br = nearest(lambda x, y: x > w * 0.85 and y > h * 0.85)
-        bl = nearest(lambda x, y: x < w * 0.15 and y > h * 0.85)
-        if None in (tl, tr, br, bl):
-            return None
-        return np.float32([tl, tr, br, bl])
+        for threshold in (100, 120, 140, 160, 180, 200):
+            _, binary = cv2.threshold(gray, threshold, 255, cv2.THRESH_BINARY_INV)
+            contours, _ = cv2.findContours(binary, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            candidates = []
+            for contour in contours:
+                x, y, cw, ch = cv2.boundingRect(contour)
+                area = cv2.contourArea(contour)
+                if area < 100 or area > 5000:
+                    continue
+                if not (0.5 <= cw / max(ch, 1) <= 2.0):
+                    continue
+                # 实心度：定位块接近满矩形；手写连笔/细边框填充率明显更低
+                if area / max(cw * ch, 1) < 0.6:
+                    continue
+                candidates.append((x + cw / 2, y + ch / 2, area))
+            if len(candidates) < 4:
+                continue
+            tl = nearest([c for c in candidates if c[0] < w * 0.15 and c[1] < h * 0.15], 0, 0)
+            tr = nearest([c for c in candidates if c[0] > w * 0.85 and c[1] < h * 0.15], w, 0)
+            br = nearest([c for c in candidates if c[0] > w * 0.85 and c[1] > h * 0.85], w, h)
+            bl = nearest([c for c in candidates if c[0] < w * 0.15 and c[1] > h * 0.85], 0, h)
+            if None not in (tl, tr, br, bl):
+                return np.float32([tl, tr, br, bl])
+        return None
 
     @staticmethod
     def _homography_align(gray: np.ndarray, ref_gray: np.ndarray) -> np.ndarray | None:
