@@ -1,0 +1,56 @@
+# 锡盟阅卷系统 · OMR 识别服务构建与部署（S04 主实例 + S02/S06 副本）
+#
+# 流程：CI 通过 SSH 到 S04 宿主
+#   1) git pull → docker build → 用仓库 compose 重建 S04 主实例（8080）→ 健康检查
+#   2) 调用 deploy/deploy-s02.sh：同步 compose + docker save|gzip|ssh docker load →
+#      重建全部副本（S02:18080、S06:8080）→ 健康检查
+#
+# 为什么两套都要发：Java 端按服务发现轮询两套 OMR，任一实例镜像/代码落后都会
+# 造成「时好时坏」或整批失败（2026-12-07 多页模板页数判断不一致事故即 S02 落后 + 缓存缺陷）。
+when:
+  - event: push
+    branch: [feat/ai0-ai-infra, main]
+  - event: manual
+
+steps:
+  deploy:
+    # 改用本地已缓存的 maven 镜像（自带 ssh），无需 apk add：
+    # 生产出网按 IP 白名单放行，dl-cdn.alpinelinux.org（CDN）不可达，apk 必然失败。
+    image: maven:3.9-eclipse-temurin-21
+    commands:
+      - install -m 600 /keys/id_ed25519 /tmp/k
+      - |
+        ssh -i /tmp/k -o StrictHostKeyChecking=no -o BatchMode=yes root@192.168.3.207 '
+          set -e
+          cd /opt/xm/omr-src
+          # 清理历史遗留的未跟踪 deploy/ 文件与本地改动（曾因 git pull 冲突导致流水线失败）
+          git clean -fd deploy models >/dev/null 2>&1 || true
+          git checkout -- . >/dev/null 2>&1 || true
+          git pull --ff-only
+          echo "== 构建镜像 =="
+          docker build -q -t omr-service:v1 .
+          echo "== 用仓库 compose 重建 S04 容器 =="
+          cp deploy/s04/docker-compose.yml /opt/xm/omr-stack/docker-compose.yml
+          cd /opt/xm/omr-stack
+          docker compose up -d --force-recreate
+          echo "== S04 健康检查 =="
+          ok=0
+          for i in $(seq 1 36); do
+            code=$(curl -s -o /dev/null -w "%{http_code}" http://127.0.0.1:8080/v1/health 2>/dev/null || true)
+            if [ "$code" = "200" ]; then
+              echo "S04 OMR healthy ($(curl -s http://127.0.0.1:8080/v1/health))"
+              ok=1
+              break
+            fi
+            echo "  等待中... ($code)"
+            sleep 5
+          done
+          if [ "$ok" != "1" ]; then
+            echo "S04 OMR 健康检查超时" >&2
+            docker logs --tail 30 xm-omr >&2
+            exit 1
+          fi
+          echo "== 部署 S02 副本（同步镜像 + compose + 重建 + 健康检查）=="
+          cd /opt/xm/omr-src
+          bash deploy/deploy-s02.sh
+        '

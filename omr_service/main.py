@@ -8,7 +8,9 @@
 from __future__ import annotations
 
 import logging
+import threading
 from contextlib import asynccontextmanager
+from datetime import datetime, timedelta
 
 import uvicorn
 
@@ -16,6 +18,7 @@ from omr_service.api.app import create_app
 from omr_service.config import OmrSettings, load_settings
 from omr_service.core.service import OmrService
 from omr_service.core.task_registry import TaskRegistry
+from omr_service.engine.crop_cleaner import clean_expired_crops
 
 logger = logging.getLogger(__name__)
 
@@ -45,6 +48,27 @@ def _setup_dependencies(settings: OmrSettings) -> tuple[OmrService, TaskRegistry
     from omr_service.engine.xfyun_ocr import build_xfyun_clients
     xfyun_doc, xfyun_hw = build_xfyun_clients(settings)
 
+    # 复用 Redis client（模板解析配置持久化 + 任务状态都用它，必须先建再构造 OmrService）
+    if settings.redis_enabled:
+        try:
+            from omr_service.mq.client import get_redis_client
+            redis_client = get_redis_client(settings)
+        except Exception as e:
+            logger.warning("Redis client init failed: %s, task_registry will be None", e)
+            redis_client = None
+    else:
+        redis_client = None
+
+    # 模板解析配置持久化：识别任务在内存缓存 miss（重启/TTL/多实例）时据此重建
+    template_spec_store = None
+    if redis_client is not None:
+        from omr_service.loader.template_spec_store import TemplateSpecStore
+        template_spec_store = TemplateSpecStore(
+            redis_client,
+            ttl_seconds=settings.template_spec_ttl_seconds,
+            key_prefix=settings.template_spec_key_prefix,
+        )
+
     service = OmrService(
         template_store=template_store,
         image_loader=image_loader,
@@ -56,25 +80,18 @@ def _setup_dependencies(settings: OmrSettings) -> tuple[OmrService, TaskRegistry
         ocr_confidence_threshold=settings.ocr_confidence_threshold,
         xfyun_doc=xfyun_doc,
         xfyun_hw=xfyun_hw,
+        template_spec_store=template_spec_store,
     )
-
-    # 复用 Redis client
-    if settings.redis_enabled:
-        try:
-            from omr_service.mq.client import get_redis_client
-            redis_client = get_redis_client(settings)
-        except Exception as e:
-            logger.warning("Redis client init failed: %s, task_registry will be None", e)
-            redis_client = None
-    else:
-        redis_client = None
 
     task_registry = TaskRegistry(
         redis_client=redis_client,
         hash_prefix=settings.redis_result_hash_prefix,
     )
 
-    return service, task_registry, {"template_store": template_store}
+    return service, task_registry, {
+        "template_store": template_store,
+        "template_spec_store": template_spec_store,
+    }
 
 
 def _start_consumer(settings: OmrSettings, service: OmrService, template_store=None):
@@ -96,6 +113,36 @@ def _start_consumer(settings: OmrSettings, service: OmrService, template_store=N
     except Exception as e:
         logger.warning("Failed to start consumer: %s", e)
         return None
+
+
+def _start_crop_cleaner(settings: OmrSettings):
+    """启动每日 03:30 的本地裁图清理守护线程。
+
+    返回 (stop_event, thread)：shutdown 时既可通知线程退出，也可 join 等待
+    当前清理轮次收尾（daemon 线程不 join 时进程退出会直接中断删除过程）。
+    """
+    if settings.crop_retention_days <= 0:
+        logger.info("本地裁图清理已停用，保留期配置为 %s 天", settings.crop_retention_days)
+        return None
+    stop_event = threading.Event()
+
+    def run():
+        while not stop_event.is_set():
+            now = datetime.now()
+            next_run = now.replace(hour=3, minute=30, second=0, microsecond=0)
+            if now >= next_run:
+                next_run += timedelta(days=1)
+            if stop_event.wait(max(1.0, (next_run - now).total_seconds())):
+                break
+            try:
+                clean_expired_crops(settings.crop_output_dir, settings.crop_retention_days)
+            except Exception:
+                logger.exception("本地裁图定时清理执行失败")
+
+    thread = threading.Thread(target=run, name="omr-crop-cleaner", daemon=True)
+    thread.start()
+    logger.info("本地裁图清理线程已启动：保留 %s 天，每日 03:30 执行", settings.crop_retention_days)
+    return stop_event, thread
 
 
 def _start_nacos(settings: OmrSettings) -> None:
@@ -130,16 +177,24 @@ def main() -> None:
 
     # 使用 lifespan 管理 Nacos 注册与 Consumer 生命周期
     consumer_ref: list = [None]  # 闭包可变引用传递
+    crop_cleaner_ref: list = [None]
 
     @asynccontextmanager
     async def lifespan(app_instance):
         # startup
         consumer_ref[0] = _start_consumer(settings, service, template_store=shared_template_store)
+        crop_cleaner_ref[0] = _start_crop_cleaner(settings)
         _start_nacos(settings)
         yield
         # shutdown
         logger.info("Shutting down OMR service")
         _deregister_nacos()
+        if crop_cleaner_ref[0] is not None:
+            # 先通知清理线程退出，再 join 等当前清理轮次收尾（最多 30s），
+            # 避免进程退出时正在删除的轮次被硬中断。
+            stop_event, cleaner_thread = crop_cleaner_ref[0]
+            stop_event.set()
+            cleaner_thread.join(timeout=30)
         if consumer_ref[0] is not None:
             try:
                 consumer_ref[0].stop()

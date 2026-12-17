@@ -62,6 +62,50 @@ def test_golden_template_request_valid():
     assert req.template_id == "t-1"
 
 
+def test_golden_template_request_preserves_java_option_axis_and_reverse_q():
+    """HTTP 入口不得吞掉 Java 发送的 optionAxis/reverseQ，否则竖排/倒序配置会被引擎按默认横排处理。"""
+    from omr_service.core.service import normalize_columns
+
+    raw = GoldenTemplateRequest.model_validate({
+        "template_id": "2133130153012781058",
+        "template_image_url": "http://x/tpl.jpg",
+        "columns": [{
+            "columnId": "col-0",
+            "columnIndex": 0,
+            "x1": 671, "y1": 456, "x2": 754, "y2": 601,
+            "questionStart": 1,
+            "questionCount": 4,
+            "optionsPerQuestion": 4,
+            "optionAxis": "y",
+            "reverseQ": True,
+            "pageIndex": 0,
+        }],
+    })
+    dumped = raw.model_dump()
+    col = dumped["columns"][0]
+    assert col["option_axis"] == "y"
+    assert col["reverse_q"] is True
+    assert col["options_per_question"] == 4
+
+    normalized = normalize_columns(dumped["columns"])[0]
+    assert normalized["option_axis"] == "y"
+    assert normalized["reverse_q"] is True
+    assert normalized["start_q"] == 1
+    assert normalized["num_q"] == 4
+    assert normalized["num_options"] == 4
+    assert normalized["x1"] == 671 and normalized["y2"] == 601
+
+
+def test_column_config_accepts_snake_case_option_axis():
+    c = ColumnConfig(
+        x1=1, y1=2, x2=101, y2=202,
+        question_start=5, question_count=4, options_per_question=4,
+        option_axis="y", reverse_q=False,
+    )
+    assert c.option_axis == "y"
+    assert c.reverse_q is False
+
+
 def test_create_task_request_recognize():
     req = CreateTaskRequest(
         task_type=TaskType.RECOGNIZE,

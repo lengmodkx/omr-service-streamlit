@@ -1,5 +1,6 @@
 """模板缓存 — 内存存储解析后的模板上下文"""
 import copy
+import logging
 import threading
 import time
 from dataclasses import dataclass, field
@@ -8,6 +9,16 @@ from typing import Any, Dict, List, Optional
 import numpy as np
 
 from omr_service.engine.standard_template import StandardTemplate
+
+logger = logging.getLogger(__name__)
+
+
+def _bubble_page(bubble: Dict[str, Any]) -> int:
+    """取气泡所属页码（脏数据回退 0）。"""
+    try:
+        return int(bubble.get("page_index", 0) or 0)
+    except (TypeError, ValueError):
+        return 0
 
 
 @dataclass
@@ -71,16 +82,37 @@ class TemplateStore:
             old_subjective[key] = r
         merged_subjective = list(old_subjective.values())
 
-        # 气泡：追加并保留 page_index 标记
-        merged_bubbles = list(getattr(old.standard_template, "bubbles", []) or [])
-        merged_bubbles.extend(getattr(new.standard_template, "bubbles", []) or [])
+        # 气泡：按「页码」整体替换（同一页重新解析后必须覆盖旧气泡，不能追加）。
+        # 历史问题：追加会导致反复保存/预热后缓存里残留旧题号气泡，
+        # 识别结果出现"第1页 Q5..Q12 + Q1..Q4"这种新旧题号混杂的答案。
+        old_bubbles = list(getattr(old.standard_template, "bubbles", []) or []) \
+            if old.standard_template is not None else []
+        new_bubbles = list(getattr(new.standard_template, "bubbles", []) or []) \
+            if new.standard_template is not None else []
+        new_pages = {_bubble_page(b) for b in new_bubbles}
+        kept_old_bubbles = [b for b in old_bubbles if _bubble_page(b) not in new_pages]
+        merged_bubbles = kept_old_bubbles + new_bubbles
+
+        # 标准答案：保留未被重新解析页面的旧答案，再用新解析结果覆盖（题号为引擎内部题号）
+        old_answers = dict(getattr(old.standard_template, "answers", None) or {}) \
+            if old.standard_template is not None else {}
+        new_answers = dict(getattr(new.standard_template, "answers", None) or {}) \
+            if new.standard_template is not None else {}
+        kept_qs = {b["q"] for b in kept_old_bubbles}
+        merged_answers = {q: a for q, a in old_answers.items() if q in kept_qs}
+        merged_answers.update(new_answers)
 
         # 保留旧的 StandardTemplate 作为默认参考图（通常是 A 面），
         # 避免后页（B 面）调用覆盖默认参考图导致 A 面选择题 ECC 对齐失败。
         # 多页选择题支持后续再按 page_index 选择对应参考图。
-        # deep copy 避免修改共享缓存
-        merged_template = copy.deepcopy(old.standard_template)
-        merged_template.bubbles = merged_bubbles
+        # deep copy 避免修改共享缓存；旧模板为空（首次只有单页配置）时用新模板作基底
+        base_template = old.standard_template if old.standard_template is not None else new.standard_template
+        if base_template is None:
+            merged_template = None
+        else:
+            merged_template = copy.deepcopy(base_template)
+            merged_template.bubbles = merged_bubbles
+            merged_template.answers = merged_answers
 
         # 合并多页参考图
         merged_page_images = dict(old.page_images or {})

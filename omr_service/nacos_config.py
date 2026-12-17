@@ -25,6 +25,9 @@ _NACOS_KEY_MAP: Dict[str, str] = {
     "redis.port": "redis_port",
     "redis.password": "redis_password",
     "redis.db": "redis_db",
+    "redis.sentinel_master": "redis_sentinel_master",
+    "redis.sentinel_nodes": "redis_sentinel_nodes",
+    "redis.sentinel_password": "redis_sentinel_password",
     "redis.job_stream": "redis_stream_job",
     "redis.result_stream": "redis_stream_result",
     "redis.consumer_group": "redis_consumer_group",
@@ -34,6 +37,7 @@ _NACOS_KEY_MAP: Dict[str, str] = {
     "nacos_group_name": "nacos_group",
     "crop_output_dir": "crop_output_dir",
     "crop_base_url": "crop_base_url",
+    "crop.retention-days": "crop_retention_days",
     "sync_timeout_seconds": "sync_timeout_seconds",
 }
 

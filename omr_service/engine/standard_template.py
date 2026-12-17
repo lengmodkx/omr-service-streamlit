@@ -1,4 +1,4 @@
-﻿"""
+"""
 标准模板对比法 — 核心类
 用一张正确填涂的答题卡同时充当定位基准和标准答案
 """
@@ -18,6 +18,9 @@ class StandardTemplate:
 
         for cfg in column_configs:
             col_bubbles = self._generate_grid(cfg)
+            if image is not None and cfg.get("option_axis", "x") == "y":
+                # 竖排选项：题号列沿 x 轴。先按模板图墨迹投影定位真实气泡列，再做局部校准
+                self._refine_option_axis_y_columns(image, cfg, col_bubbles)
             self.bubbles.extend(col_bubbles)
 
         if image is not None:
@@ -192,6 +195,68 @@ class StandardTemplate:
                 b["y"] = new_y
 
     @staticmethod
+    def _refine_option_axis_y_columns(image: np.ndarray, cfg: Dict, bubbles: List[Dict]) -> None:
+        """竖排选项（option_axis=y）题号列自动定位：按模板图墨迹投影找真实气泡列中心。
+
+        背景（2026-12-16）：旧逻辑把用户框选区域按 num_q 均匀切分作为题号列。老师画框常有留白
+        （例如框 x=642..747 宽105，实际三列气泡中心约666/687/708），均匀切分得到659/694/729，
+        最后一列 Q11 预测位置偏离真实气泡20px以上，局部校准（题目轴仅±2px）无法拉回，
+        出现 Q11漏识/错识及前端气泡框位置不对。
+
+        这里在局部校准前，先对模板图框内做垂直方向暗度投影：每一列气泡（含印刷轮廓及可能填涂）
+        形成一条连续暗带；排除实心长边框线后，取最接近 num_q 的暗带中心作为列坐标。
+        仅当检测到的暗带数恰好等于 num_q 时覆盖初始位置，否则保留均匀切分回退，兼容浅色模板/其他卡型。
+        """
+        gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY) if len(image.shape) == 3 else image
+        h, w = gray.shape[:2]
+        x1 = max(0, int(cfg["x1"]))
+        y1 = max(0, int(cfg["y1"]))
+        x2 = min(w, int(cfg["x2"]))
+        y2 = min(h, int(cfg["y2"]))
+        num_q = int(cfg.get("num_q", 0) or 0)
+        num_options = int(cfg.get("num_options", 4) or 4)
+        if x2 <= x1 or y2 <= y1 or num_q <= 0 or num_options <= 0 or not bubbles:
+            return
+        roi = gray[y1:y2, x1:x2].astype(np.float32)
+        # 纸面约235~255；用235为基线累积暗度，投影到 x 轴后每条气泡列呈连续暗带
+        dark = np.clip(235.0 - roi, 0.0, None)
+        projection = dark.mean(axis=0)
+        active = projection > 8.0
+        runs = []
+        start = None
+        for idx, flag in enumerate(active):
+            if flag and start is None:
+                start = idx
+            elif not flag and start is not None:
+                runs.append((start, idx - 1))
+                start = None
+        if start is not None:
+            runs.append((start, len(active) - 1))
+
+        col_w = (cfg["x2"] - cfg["x1"]) / num_q
+        expected_bubble_w = max(8, int(col_w * 0.5))
+        min_run_width = max(4, int(round(expected_bubble_w * 0.35)))
+        centers = []
+        for run_start, run_end in runs:
+            run_width = run_end - run_start + 1
+            peak = float(projection[run_start:run_end + 1].max())
+            # 排除长竖边框线：覆盖整列、平均暗度极高且通常很窄；气泡列的投影均值约 20~65
+            if run_width < min_run_width or peak > 120.0:
+                continue
+            centers.append(x1 + (run_start + run_end) / 2.0)
+        if len(centers) != num_q:
+            return
+        centers.sort()
+        start_q = int(cfg["start_q"])
+        reverse_q = bool(cfg.get("reverse_q", False))
+        for b in bubbles:
+            qi = int(b["q"]) - start_q
+            if qi < 0 or qi >= num_q:
+                continue
+            col_idx = (num_q - 1 - qi) if reverse_q else qi
+            b["x"] = int(round(centers[col_idx]))
+
+    @staticmethod
     def _sample_bubble(blurred: np.ndarray, bx: int, by: int,
                        bw: int, bh: int, img_w: int, img_h: int,
                        auto_tune: bool = False) -> float:
@@ -301,9 +366,14 @@ class StandardTemplate:
         # 修复 OMR0002 14A Q9 真实多涂(A=156, C=159)被旧阈值漏判
         # 旧阈值 v<150 让两个 156/159 都被排掉,导致 dark_count=0 落到防线3 误判 single
         dark_count = sum(1 for _, v in sorted_opts if other_mean - v > 24 and v < 170)
-        abs_dark = sum(1 for v in all_vals if v < 160)  # 处理全体偏暗的极端情况
+        # 绝对暗底色只在纸张整体偏暗时兜底；160 会把 150 左右的纸面噪声也算成填涂，
+        # 多选题会被拼成 ABCD。这里收紧到 100。
+        abs_dark = sum(1 for v in all_vals if v < 100)
         # 收集所有填涂的选项(用于多选题显示),与上方检测口径一致
-        dark_opts = sorted([o for o, v in sorted_opts if (other_mean - v > 24 and v < 170) or v < 160])
+        dark_opts = sorted(
+            [o for o, v in sorted_opts
+             if (other_mean - v > 24 and v < 170) or (v < 100 and mean_val < 130)]
+        )
         # 空白信号: ≥2 个其他选项是真正纯白(>=254)时,允许 best 略有差异不判 empty
         # 用于防线1 豁免,避免"大部分选项 248~252,best=240"的浅填涂被误判为空
         strong_white = sum(1 for v in all_vals if v >= 254)
@@ -323,7 +393,7 @@ class StandardTemplate:
         # 2026-06-04 调整 gap 阈值 30→40: 覆盖 "C+D 双重填涂但 D 偏深 C 偏浅" 的边界 case
         # (OMR0013 21A Q12:D=110 C=142 gap=32, 旧阈值会漏判多选)
         # abs_dark 仅在整体偏暗时(mean<130)启用,避免正常亮度下误判
-        elif (dark_count >= 2 and gap <= 40) or (abs_dark >= 2 and gap <= 20 and mean_val < 130):
+        elif (dark_count >= 2 and gap <= 40) or (abs_dark >= 2 and mean_val < 130):
             return {"answer": "".join(dark_opts) if dark_opts else best_opt, "status": "multi"}
         # 防线3 统一规则 (2026-06-04 合并原防线3 + 防线3b 分支1):
         # 核心: best_delta > 12 + gap > 5 (相对暗度+集中度,挡住印刷线/扫描噪声)
@@ -338,6 +408,89 @@ class StandardTemplate:
         # 模糊
         else:
             return {"answer": None, "status": "uncertain"}
+
+    @staticmethod
+    def _find_corner_markers(gray: np.ndarray) -> np.ndarray | None:
+        """检测答题卡四角的黑色定位方块，返回 [左上, 右上, 右下, 左下] 中心点。
+
+        定位块是整张卡上面积最大、最靠近四角的实心黑块；比 SIFT 文字特征稳定得多，
+        不会因为题干文字重复而估出退化单应。
+
+        2026-12-16 加固：
+        - 不再用固定阈值 80：部分空白模板/浅色扫描的定位块灰度在 80~160，固定阈值会漏检
+          某一个角（常见左下角与边框粘连/偏浅），导致参考图返回 None，整条单应校正链路被跳过；
+        - 按多个阈值重试，要求候选是实心近方形（填充率 >= 0.6，排除手写文字/边框线）；
+        - 每个角取「离角点最近」的实心块而不是面积最大：手写演算的大块墨迹可能比定位块更大，
+          原先按面积会把右上角的手写块误当定位块，得到错误的单应矩阵。
+        """
+        h, w = gray.shape[:2]
+
+        def nearest(pool, corner_x, corner_y):
+            if not pool:
+                return None
+            # 真实定位块就在四角边缘；取欧氏距离最近的实心块，避免被较大手写墨迹吸走
+            return min(pool, key=lambda c: (c[0] - corner_x) ** 2 + (c[1] - corner_y) ** 2)[:2]
+
+        for threshold in (100, 120, 140, 160, 180, 200):
+            _, binary = cv2.threshold(gray, threshold, 255, cv2.THRESH_BINARY_INV)
+            contours, _ = cv2.findContours(binary, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            candidates = []
+            for contour in contours:
+                x, y, cw, ch = cv2.boundingRect(contour)
+                area = cv2.contourArea(contour)
+                if area < 100 or area > 5000:
+                    continue
+                if not (0.5 <= cw / max(ch, 1) <= 2.0):
+                    continue
+                # 实心度：定位块接近满矩形；手写连笔/细边框填充率明显更低
+                if area / max(cw * ch, 1) < 0.6:
+                    continue
+                candidates.append((x + cw / 2, y + ch / 2, area))
+            if len(candidates) < 4:
+                continue
+            tl = nearest([c for c in candidates if c[0] < w * 0.15 and c[1] < h * 0.15], 0, 0)
+            tr = nearest([c for c in candidates if c[0] > w * 0.85 and c[1] < h * 0.15], w, 0)
+            br = nearest([c for c in candidates if c[0] > w * 0.85 and c[1] > h * 0.85], w, h)
+            bl = nearest([c for c in candidates if c[0] < w * 0.15 and c[1] > h * 0.85], 0, h)
+            if None not in (tl, tr, br, bl):
+                return np.float32([tl, tr, br, bl])
+        return None
+
+    @staticmethod
+    def _homography_align(gray: np.ndarray, ref_gray: np.ndarray) -> np.ndarray | None:
+        """用四角黑色定位块估计目标卡到模板的单应矩阵并透视校正。
+
+        手机拍照不是纯平移/旋转，ECC 的欧式变换无法消除透视；四角定位块是印刷的
+        实心黑方块，特征稳定，用它做单应比 SIFT 文字匹配可靠。
+        """
+        try:
+            scan_corners = StandardTemplate._find_corner_markers(gray)
+            ref_corners = StandardTemplate._find_corner_markers(ref_gray)
+            if scan_corners is None or ref_corners is None:
+                return None
+            homography, mask = cv2.findHomography(scan_corners, ref_corners, cv2.RANSAC, 5.0)
+            if homography is None:
+                return None
+            ref_h, ref_w = ref_gray.shape[:2]
+            scan_h, scan_w = gray.shape[:2]
+            projected = cv2.perspectiveTransform(
+                np.float32([[[0, 0]], [[scan_w, 0]], [[scan_w, scan_h]], [[0, scan_h]]]),
+                homography,
+            ).reshape(-1, 2)
+            margin_x, margin_y = ref_w * 0.15, ref_h * 0.15
+            if (
+                projected[:, 0].min() < -margin_x
+                or projected[:, 0].max() > ref_w + margin_x
+                or projected[:, 1].min() < -margin_y
+                or projected[:, 1].max() > ref_h + margin_y
+            ):
+                return None
+            return cv2.warpPerspective(
+                gray, homography, (ref_w, ref_h),
+                flags=cv2.INTER_LINEAR,
+            )
+        except Exception:
+            return None
 
     def recognize(self, target_img: np.ndarray, debug: bool = False) -> Dict:
         """主入口：全局ECC对齐 → 采样 → 判断 → 对比标准答案。
@@ -369,26 +522,34 @@ class StandardTemplate:
         blurred = cv2.GaussianBlur(gray, (5, 5), 0)
         h, w = gray.shape
 
-        # 全局ECC对齐：将待识别卡片对齐到标准模板，消除扫描偏移
+        # 手机拍照/高扫会有透视/平移：先用特征点单应对齐到模板尺寸，
+        # 否则仅靠 ECC 平移旋转在倾斜照片上会整体偏移（选项采到相邻列）。
         if self.image is not None:
             ref_gray = cv2.cvtColor(self.image, cv2.COLOR_BGR2GRAY) if len(self.image.shape) == 3 else self.image
-            ref_blur = cv2.GaussianBlur(ref_gray, (5, 5), 0)
-            if blurred.shape != ref_blur.shape:
-                blurred = cv2.resize(blurred, (ref_blur.shape[1], ref_blur.shape[0]))
-            warp_matrix = np.eye(2, 3, dtype=np.float32)
-            criteria = (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 100, 1e-6)
-            try:
-                _, warp_matrix = cv2.findTransformECC(
-                    ref_blur, blurred, warp_matrix,
-                    cv2.MOTION_EUCLIDEAN, criteria
-                )
-                blurred = cv2.warpAffine(
-                    blurred, warp_matrix, (ref_blur.shape[1], ref_blur.shape[0]),
-                    flags=cv2.INTER_LINEAR + cv2.WARP_INVERSE_MAP
-                )
-                h, w = ref_blur.shape
-            except cv2.error:
-                pass  # 对齐失败则使用原始图像
+            warped = self._homography_align(gray, ref_gray)
+            if warped is not None:
+                # 四角定位块单应已经把透视/旋转/缩放全部校正，再叠 ECC 反而会被
+                # 局部文字吸偏（多选题 Q11~Q15 全部采到黑边就是这个原因）。
+                blurred = cv2.GaussianBlur(warped, (5, 5), 0)
+                h, w = blurred.shape
+            else:
+                ref_blur = cv2.GaussianBlur(ref_gray, (5, 5), 0)
+                if blurred.shape != ref_blur.shape:
+                    blurred = cv2.resize(blurred, (ref_blur.shape[1], ref_blur.shape[0]))
+                warp_matrix = np.eye(2, 3, dtype=np.float32)
+                criteria = (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 100, 1e-6)
+                try:
+                    _, warp_matrix = cv2.findTransformECC(
+                        ref_blur, blurred, warp_matrix,
+                        cv2.MOTION_EUCLIDEAN, criteria
+                    )
+                    blurred = cv2.warpAffine(
+                        blurred, warp_matrix, (ref_blur.shape[1], ref_blur.shape[0]),
+                        flags=cv2.INTER_LINEAR + cv2.WARP_INVERSE_MAP
+                    )
+                    h, w = ref_blur.shape
+                except cv2.error:
+                    pass  # 对齐失败则使用原始图像
 
         q_groups = {}
         for b in self.bubbles:

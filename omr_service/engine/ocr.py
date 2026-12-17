@@ -5,8 +5,11 @@
 """
 
 import logging
+import os
 import re
 import threading
+from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FutureTimeoutError
 from typing import Any, Dict, List, Optional, Tuple
 
 
@@ -15,6 +18,27 @@ import cv2
 import numpy as np
 
 logger = logging.getLogger(__name__)
+
+# 镜像内置 PaddleOCR 模型根目录（Dockerfile COPY models/ 到这里）。
+# 生产环境无外网 DNS，PaddleOCR 默认在首次识别时联网下载模型必然失败，
+# 因此镜像内预置 det/rec/cls 三个 PP-OCRv4 模型并在初始化时显式指定目录。
+PADDLE_MODEL_ROOT = os.getenv("OMR_PADDLE_MODEL_ROOT", "/app/models/paddleocr")
+
+_MODEL_DIR_KEYS = (
+    ("det_model_dir", "det"),
+    ("rec_model_dir", "rec"),
+    ("cls_model_dir", "cls"),
+)
+
+
+def local_model_dirs() -> Dict[str, str]:
+    """返回镜像内置模型目录（缺失或未打全时返回空 dict，回退默认联网下载逻辑）。"""
+    dirs: Dict[str, str] = {}
+    for key, sub in _MODEL_DIR_KEYS:
+        path = os.path.join(PADDLE_MODEL_ROOT, sub)
+        if os.path.isfile(os.path.join(path, "inference.pdmodel")):
+            dirs[key] = path
+    return dirs if len(dirs) == len(_MODEL_DIR_KEYS) else {}
 
 # 「条码标签区」字段标识（框题管理中单独框选印刷标签条，与前端/Java 约定一致）
 BARCODE_LABEL_FIELD = "barcode_label"
@@ -71,6 +95,12 @@ class PersonalInfoOcr:
     # PaddleOCR 推理调用串行锁：Paddle 推理引擎不是线程安全的，
     # 批量任务多 worker 并发调用 engine.ocr() 会偶发异常/返回空，导致个别答题卡个人信息识别为空
     _ocr_call_lock = threading.Lock()
+    # Paddle 预测器与线程绑定：初始化与推理固定放在同一个专用线程执行。
+    # 直接在 uvicorn 线程池 / MQ 消费者线程里调用，会在并发场景下抛
+    # "could not execute a primitive"（oneDNN primitive 与线程/上下文绑定），
+    # 表现为个人信息 OCR 时好时坏（空结果）。
+    _ocr_executor: Optional[ThreadPoolExecutor] = None
+    _executor_lock = threading.Lock()
     # 初始化进行中标记：PaddleOCR 初始化（import/模型加载）可能永久挂起，
     # 若在持锁状态下挂起会导致后续所有调用卡在 _init_lock 上（每个任务泄漏一个线程+延迟超时）。
     # 改为锁内只改标记、锁外执行初始化；标记为 True 时后续调用直接按不可用处理（秒回），不等待。
@@ -84,6 +114,30 @@ class PersonalInfoOcr:
                 if cls._instance is None:
                     cls._instance = super().__new__(cls)
         return cls._instance
+
+    @classmethod
+    def _get_ocr_executor(cls) -> ThreadPoolExecutor:
+        """OCR 专用单线程执行器（懒创建，进程内唯一）。"""
+        if cls._ocr_executor is None:
+            with cls._executor_lock:
+                if cls._ocr_executor is None:
+                    cls._ocr_executor = ThreadPoolExecutor(
+                        max_workers=1, thread_name_prefix="paddle-ocr"
+                    )
+        return cls._ocr_executor
+
+    @classmethod
+    def _run_in_ocr_thread(cls, fn: Any, timeout: float = 120.0) -> Any:
+        """在专用 OCR 线程执行 Paddle 初始化/推理；超时或异常返回 None。"""
+        future = cls._get_ocr_executor().submit(fn)
+        try:
+            return future.result(timeout=timeout)
+        except FutureTimeoutError:
+            logger.warning("Paddle OCR 执行超时(%.0fs)，本次按失败处理", timeout)
+            return None
+        except Exception as exc:  # noqa: BLE001 - 统一按失败处理，避免影响识别主流程
+            logger.warning("OCR 识别异常: %s", exc)
+            return None
 
     def _get_engine(self) -> Any:
         """懒加载 PaddleOCR 引擎，初始化失败/挂起时返回 None 并记录日志（线程安全）
@@ -106,12 +160,25 @@ class PersonalInfoOcr:
         try:
             from paddleocr import PaddleOCR
 
-            self._ocr_engine = PaddleOCR(
+            kwargs: Dict[str, Any] = dict(
                 use_angle_cls=True,
                 lang="ch",
                 show_log=False,
                 enable_mkldnn=False,
             )
+            model_dirs = local_model_dirs()
+            if model_dirs:
+                kwargs.update(model_dirs)
+                logger.info("PaddleOCR 使用镜像内置模型: %s", PADDLE_MODEL_ROOT)
+            else:
+                logger.warning(
+                    "未找到内置 OCR 模型(%s)，将尝试联网下载；生产无外网 DNS 时会失败",
+                    PADDLE_MODEL_ROOT,
+                )
+            engine = PersonalInfoOcr._run_in_ocr_thread(lambda: PaddleOCR(**kwargs), timeout=300.0)
+            if engine is None:
+                raise RuntimeError("PaddleOCR 初始化超时或失败")
+            self._ocr_engine = engine
             logger.info("PaddleOCR 初始化成功")
         except Exception as e:
             logger.warning("PaddleOCR 初始化失败，个人信息 OCR 将不可用: %s", e)
@@ -347,13 +414,7 @@ class PersonalInfoOcr:
     @staticmethod
     def _recognize_one(engine: Any, image: np.ndarray) -> tuple[str, float]:
         """单张图片 OCR，返回 (文本, 平均置信度)"""
-        try:
-            # Paddle 推理非线程安全，串行化调用
-            with PersonalInfoOcr._ocr_call_lock:
-                result = engine.ocr(image, cls=True)
-        except Exception as e:
-            logger.warning("OCR 识别异常: %s", e)
-            return "", 0.0
+        result = PersonalInfoOcr._run_in_ocr_thread(lambda: engine.ocr(image, cls=True))
 
         # PaddleOCR 返回结构：[[[box], (text, confidence)], ...]
         if not result or not result[0]:
@@ -643,13 +704,7 @@ class PersonalInfoOcr:
     @staticmethod
     def _ocr_block_lines(engine: Any, image: np.ndarray) -> Optional[tuple]:
         """对整块考生信息区执行一次 OCR，返回 (文本行列表, 置信度列表)；异常时返回 None。"""
-        try:
-            # Paddle 推理非线程安全，串行化调用
-            with PersonalInfoOcr._ocr_call_lock:
-                result = engine.ocr(image, cls=True)
-        except Exception as e:
-            logger.warning("考生信息区 OCR 异常: %s", e)
-            return None
+        result = PersonalInfoOcr._run_in_ocr_thread(lambda: engine.ocr(image, cls=True))
 
         if not result or not result[0]:
             return [], []
@@ -663,6 +718,44 @@ class PersonalInfoOcr:
                     texts.append(text)
                 confidences.append(float(conf) if conf is not None else 0.0)
         return texts, confidences
+
+    def recognize_page_lines(self, image: np.ndarray) -> Dict[str, Any]:
+        """整页通用 OCR（对外 /v1/ocr/handwriting、/v1/ocr/formula 路由使用）。
+
+        复用本类 PaddleOCR 引擎（懒加载单例）、串行推理锁与预处理（灰度 + CLAHE + 去噪），
+        不做姓名清洗、条码解码等答题卡专用后处理；引擎不可用/识别为空/推理异常
+        均返回空结果（text 空串、lines 空列表），不抛异常。
+
+        Args:
+            image: 待识别图片（BGR 或灰度）
+
+        Returns:
+            {"text": str, "lines": [{"text": str, "confidence": float}], "engine": "paddle"}
+        """
+        empty: Dict[str, Any] = {"text": "", "lines": [], "engine": "paddle"}
+        engine = self._get_engine()
+        if engine is None:
+            return empty
+        if image is None or image.size == 0:
+            return empty
+        preprocessed = self._preprocess(image)
+        result = PersonalInfoOcr._run_in_ocr_thread(lambda: engine.ocr(preprocessed, cls=True))
+
+        # PaddleOCR 返回结构：[[[box], (text, confidence)], ...]
+        if not result or not result[0]:
+            return empty
+
+        lines: List[Dict[str, Any]] = []
+        for line in result[0]:
+            if line and len(line) == 2:
+                _, (text, conf) = line
+                if text:
+                    lines.append({
+                        "text": text,
+                        "confidence": round(float(conf) if conf is not None else 0.0, 4),
+                    })
+        full_text = "\n".join(item["text"] for item in lines).strip()
+        return {"text": full_text, "lines": lines, "engine": "paddle"}
 
 
 def recognize_personal_info(
@@ -768,3 +861,8 @@ def recognize_personal_info_block(
 ) -> Dict[str, Any]:
     """便捷函数：识别考生信息区整体"""
     return PersonalInfoOcr().recognize_block(image, region)
+
+
+def recognize_page_text(image: np.ndarray) -> Dict[str, Any]:
+    """便捷函数：整页通用 OCR（对外 /v1/ocr/handwriting、/v1/ocr/formula 路由）"""
+    return PersonalInfoOcr().recognize_page_lines(image)

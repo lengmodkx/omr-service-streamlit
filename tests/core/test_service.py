@@ -426,3 +426,96 @@ def test_parse_golden_template_caches_real_page_index(service, mock_deps):
     # 主观题区域 camelCase 已归一化
     assert cached.subjective_regions[0]["page_index"] == 1
     assert cached.subjective_regions[0]["stitch_with_next"] is False
+
+
+def test_do_parse_bubbles_carry_page_index(service):
+    """模板解析输出的气泡必须透传列配置的 page_index（否则多页解析页码全为 0）。"""
+    img = np.zeros((200, 100, 3), dtype=np.uint8)
+    columns = [{
+        "x1": 0, "y1": 0, "x2": 100, "y2": 200,
+        "start_q": 1, "num_q": 2, "num_options": 4,
+        "option_axis": "x", "reverse_q": False, "page_index": 1,
+    }]
+
+    _answers, bubble_grid = service._do_parse(img, columns)
+
+    assert bubble_grid, "应当生成气泡坐标"
+    assert {b["page_index"] for b in bubble_grid} == {1}
+
+
+def test_parse_golden_template_persists_spec(service, mock_deps):
+    """解析成功后应把解析配置写入 Redis，供缓存丢失时重建"""
+    spec_store = MagicMock()
+    service.template_spec_store = spec_store
+    mock_deps["image_loader"].load.return_value = np.zeros((100, 100, 3), dtype=np.uint8)
+
+    service.parse_golden_template({
+        "template_id": 11,
+        "template_image_url": "http://x/t.jpg",
+        "columns": [],
+        "page_index": 2,
+    })
+
+    spec_store.save.assert_called_once()
+    template_id, page_index, spec = spec_store.save.call_args[0]
+    assert template_id == 11
+    assert page_index == 2
+    assert spec["template_image_url"] == "http://x/t.jpg"
+    assert spec["page_index"] == 2
+
+
+def test_parse_golden_template_skips_preview_when_disabled(service, mock_deps):
+    """重建缓存时 with_preview=False，只建气泡不跑 OCR/裁剪（避免每页多花数秒）"""
+    mock_deps["image_loader"].load.return_value = np.zeros((100, 100, 3), dtype=np.uint8)
+    service._recognize_personal_info = MagicMock()
+    service._crop_subjective = MagicMock()
+
+    service.parse_golden_template({
+        "template_id": 12,
+        "template_image_url": "http://x/t.jpg",
+        "columns": [],
+        "with_preview": False,
+        "personal_info_region": [{"field": "name", "x1": 0, "y1": 0, "x2": 10, "y2": 10}],
+        "subjective_regions": [{"q": 51, "x1": 0, "y1": 0, "x2": 10, "y2": 10}],
+    }, with_preview=False)
+
+    service._recognize_personal_info.assert_not_called()
+    service._crop_subjective.assert_not_called()
+
+
+def test_rebuild_cached_template_replays_persisted_pages(service, mock_deps):
+    """缓存缺失时按持久化配置逐页重建，重建后缓存可用"""
+    spec_store = MagicMock()
+    spec_store.load_pages.return_value = [
+        {"template_id": 13, "template_image_url": "http://x/p0.jpg", "columns": [], "page_index": 0},
+        {"template_id": 13, "template_image_url": "http://x/p1.jpg", "columns": [], "page_index": 1},
+    ]
+    service.template_spec_store = spec_store
+    mock_deps["image_loader"].load.return_value = np.zeros((50, 50, 3), dtype=np.uint8)
+    cached = MagicMock()
+    # rebuild 前 get 未命中，重建后命中
+    mock_deps["template_store"].get.side_effect = [None, cached]
+
+    assert service.rebuild_cached_template(13) is True
+    assert mock_deps["template_store"].set.call_count == 2
+
+
+def test_rebuild_cached_template_returns_false_without_spec(service, mock_deps):
+    """没有持久化配置时返回 False，识别链路仍按「模板未找到」处理"""
+    spec_store = MagicMock()
+    spec_store.load_pages.return_value = []
+    service.template_spec_store = spec_store
+    mock_deps["template_store"].get.return_value = None
+
+    assert service.rebuild_cached_template(404) is False
+    mock_deps["image_loader"].load.assert_not_called()
+
+
+def test_rebuild_cached_template_returns_true_when_already_cached(service, mock_deps):
+    """缓存已在时不应重复重建"""
+    spec_store = MagicMock()
+    service.template_spec_store = spec_store
+    mock_deps["template_store"].get.return_value = MagicMock()
+
+    assert service.rebuild_cached_template(13) is True
+    spec_store.load_pages.assert_not_called()

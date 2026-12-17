@@ -142,6 +142,57 @@ class TestBatchJobHandler(unittest.TestCase):
         handler.producer.send_result.assert_called_once()
 
 
+class TestTemplateCacheRebuild(unittest.TestCase):
+    """内存缓存缺失（OMR 重启 / TTL 过期 / 多实例）时应按持久化配置重建模板"""
+
+    def _make_handler(self):
+        cfg = MagicMock()
+        cfg.omr_max_retry = 3
+        cfg.ocr_confidence_threshold = 0.3
+        cfg.ocr_timeout_seconds = 30.0
+        cfg.crop_output_dir = "./omr_crops"
+        cfg.crop_base_url = None
+        store = MagicMock()
+        handler = BatchJobHandler(cfg, store, MagicMock(), MagicMock(), MagicMock())
+        return handler
+
+    def test_rebuilds_template_on_cache_miss(self):
+        handler = self._make_handler()
+        cached = object()
+        # 第一次 get 未命中；等锁后的二次检查仍未命中；重建完成后命中
+        handler.template_store.get.side_effect = [None, None, cached]
+        handler.service = MagicMock()
+        handler.service.spec_page_count.return_value = 0
+        handler.service.rebuild_cached_template.return_value = True
+
+        self.assertIs(handler._get_or_load_template(7), cached)
+        handler.service.rebuild_cached_template.assert_called_once_with(7)
+
+    def test_returns_none_when_no_persisted_spec(self):
+        handler = self._make_handler()
+        handler.template_store.get.return_value = None
+        handler.service = MagicMock()
+        handler.service.rebuild_cached_template.return_value = False
+
+        self.assertIsNone(handler._get_or_load_template(7))
+
+    def test_returns_none_when_service_missing(self):
+        handler = self._make_handler()
+        handler.template_store.get.return_value = None
+        handler.service = None
+
+        self.assertIsNone(handler._get_or_load_template(7))
+
+    def test_rebuild_exception_is_swallowed(self):
+        """重建失败只降级为「模板未找到」，不能把异常抛给任务处理链路"""
+        handler = self._make_handler()
+        handler.template_store.get.return_value = None
+        handler.service = MagicMock()
+        handler.service.rebuild_cached_template.side_effect = RuntimeError("redis down")
+
+        self.assertIsNone(handler._get_or_load_template(7))
+
+
 class TestXfyunClientReuse(unittest.TestCase):
     """BatchJobHandler 应复用 OmrService 已构建的讯飞客户端，避免同进程重复建 Session。"""
 

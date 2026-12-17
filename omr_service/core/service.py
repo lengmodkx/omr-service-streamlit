@@ -1,4 +1,4 @@
-﻿"""OMR 业务核心: 协议无关, 输入输出都是 plain dict.
+"""OMR 业务核心: 协议无关, 输入输出都是 plain dict.
 
 本模块不依赖 FastAPI / Pydantic / protobuf.
 
@@ -6,6 +6,7 @@
 """
 from __future__ import annotations
 
+import copy
 import logging
 import threading
 import time
@@ -183,8 +184,11 @@ class OmrService:
         ocr_confidence_threshold: float = 0.3,
         xfyun_doc=None,
         xfyun_hw=None,
+        template_spec_store=None,
     ):
         self.template_store = template_store
+        # 模板解析配置的持久化存储（可为 None：Redis 未启用时退化为纯内存缓存）
+        self.template_spec_store = template_spec_store
         self.image_loader = image_loader
         self.worker_pool = worker_pool
         self.ocr_engine = ocr_engine
@@ -210,6 +214,12 @@ class OmrService:
         template_id = self._coerce_template_id(template_id)
         images = self._load_images(scan_urls)
         cached = self.template_store.get(template_id)
+        # 多实例部署时 HTTP 解析可能落在别的实例，或只解析了部分页：
+        # 缓存缺失/页数不全时按 Redis 里的持久化解析配置补页，避免整批「模板未找到」。
+        spec_pages = self.spec_page_count(template_id)
+        if cached is None or self.cached_page_count(template_id) < spec_pages:
+            self.rebuild_cached_template(template_id, spec_pages or None)
+            cached = self.template_store.get(template_id)
         if cached is None:
             raise TemplateNotFoundError(template_id)
 
@@ -219,16 +229,10 @@ class OmrService:
         except TimeoutError as e:
             raise InternalError(f"识别超时 ({self.sync_timeout_seconds}s)") from e
 
-        # 同时输出 bubbles (按气泡坐标) 供前端可视化
-        bubble_grid = []
-        stp = getattr(cached, "standard_template", None)
-        if stp is not None and hasattr(stp, "bubbles"):
-            for b in stp.bubbles:
-                bubble_grid.append({
-                    "q": b.get("q"), "opt": b.get("opt"),
-                    "x": b.get("x"), "y": b.get("y"),
-                    "w": b.get("w"), "h": b.get("h"),
-                })
+        # 同时输出 bubbles (按气泡坐标) 供前端可视化。
+        # 多页模板必须按 page_index 合并各页气泡（带 page_index），
+        # 不能直接输出合并后的全量气泡，否则前端无法区分页面。
+        bubble_grid = self.build_multipage_bubble_grid(cached)
 
         result = {
             "code": 0,
@@ -263,7 +267,9 @@ class OmrService:
         if request.get("subjective_regions"):
             regions = normalize_subjective_regions(request["subjective_regions"])
             result["subjective_crops"] = run_with_timeout(
-                lambda: self._crop_subjective(images, regions, f"task_{template_id}"),
+                lambda: self._crop_subjective(
+                    images, regions, f"task_{template_id}", cached.page_images
+                ),
                 self.ocr_timeout_seconds,
                 "主观题裁剪",
                 [],
@@ -271,7 +277,8 @@ class OmrService:
 
         return result
 
-    def _crop_subjective(self, images: list, regions: List[Dict[str, Any]], namespace: str) -> List[Dict[str, Any]]:
+    def _crop_subjective(self, images: list, regions: List[Dict[str, Any]], namespace: str,
+                         reference_images: Optional[Dict[int, Any]] = None) -> List[Dict[str, Any]]:
         """主观题裁剪：单图场景（Java 按页拆请求）把 page_index 归一化为 0 选图，结果还原原始页码.
 
         背景：Java 端按页拆分黄金模板解析/识别请求，每页只传一张图片，但 region 的
@@ -291,7 +298,9 @@ class OmrService:
                 region_copy["page_index"] = 0
             norm_regions.append(region_copy)
 
-        crops = self.cropper.crop_subjective_regions(images, norm_regions, namespace)
+        crops = self.cropper.crop_subjective_regions(
+            images, norm_regions, namespace, reference_images=reference_images
+        )
         if single_image:
             for c in crops:
                 q = _as_int(c.get("q"))
@@ -407,8 +416,14 @@ class OmrService:
                 results[idx] = {"field": region.get("field", ""), "value": "", "confidence": 0.0}
         return results
 
-    def parse_golden_template(self, request: dict[str, Any]) -> dict[str, Any]:
-        """同步模板解析. 返回 GoldenTemplateResult dict 并缓存模板上下文供后续识别."""
+    def parse_golden_template(self, request: dict[str, Any], *, with_preview: bool = True) -> dict[str, Any]:
+        """同步模板解析. 返回 GoldenTemplateResult dict 并缓存模板上下文供后续识别.
+
+        Args:
+            request: 解析请求（template_id / template_image_url / columns / 区域配置 / page_index）。
+            with_preview: 是否做「试识别预览」（个人信息 OCR + 主观题裁剪）。
+                识别链路的缓存重建只需要气泡与区域配置，关掉预览可显著加快重建速度。
+        """
         template_id = self._coerce_template_id(request.get("template_id"))
         template_url = request.get("template_image_url")
         # 归一化三类区域配置（兼容 MQ snake_case / Java 同步链路 question_start / camelCase）
@@ -463,9 +478,19 @@ class OmrService:
         except Exception as e:
             logger.error("模板缓存失败: %s", e)
 
+        # 持久化解析配置：识别任务在缓存缺失（重启 / TTL / 多实例）时据此重建缓存
+        self._persist_template_spec(
+            template_id=int(template_id),
+            page_index=current_page,
+            template_url=template_url,
+            columns=columns,
+            personal_info_regions=personal_info_regions,
+            subjective_regions=subjective_regions,
+        )
+
         # 个人信息示例 OCR(整块识别 + 行解析)
         personal_info_sample = []
-        if personal_info_regions:
+        if with_preview and personal_info_regions:
             try:
                 personal_info_sample = run_with_timeout(
                     lambda: self._recognize_personal_info(
@@ -481,7 +506,7 @@ class OmrService:
 
         # 主观题区域裁剪预览（单图场景 page_index 自动归一化，结果还原原始页码）
         subjective_crops = []
-        if subjective_regions:
+        if with_preview and subjective_regions:
             try:
                 namespace = f"template_{template_id}"
                 subjective_crops = run_with_timeout(
@@ -509,6 +534,96 @@ class OmrService:
             "elapsed_ms": int((time.monotonic() - t0) * 1000),
         }
         return result
+
+    def _persist_template_spec(
+        self,
+        *,
+        template_id: int,
+        page_index: int,
+        template_url: str,
+        columns: list,
+        personal_info_regions: list,
+        subjective_regions: list,
+    ) -> None:
+        """把本次解析配置写入 Redis，供缓存丢失时重建（失败不影响本次解析）。"""
+        store = self.template_spec_store
+        if store is None:
+            return
+        store.save(
+            int(template_id),
+            int(page_index),
+            {
+                "template_id": int(template_id),
+                "template_image_url": template_url,
+                "columns": columns,
+                "personal_info_region": personal_info_regions,
+                "subjective_regions": subjective_regions,
+                "page_index": int(page_index),
+            },
+        )
+
+    def cached_page_count(self, template_id) -> int:
+        """当前进程内缓存已包含的模板页数（多页模板用于判断缓存是否完整）。"""
+        tid = self._coerce_template_id(template_id)
+        cached = self.template_store.get(tid) if tid is not None else None
+        return len(getattr(cached, "page_images", None) or {}) if cached is not None else 0
+
+    def spec_page_count(self, template_id) -> int:
+        """Redis 持久化解析配置里的模板页数（0 表示没有持久化配置）。"""
+        store = self.template_spec_store
+        if store is None:
+            return 0
+        tid = self._coerce_template_id(template_id)
+        if tid is None:
+            return 0
+        try:
+            return len(store.load_pages(tid) or [])
+        except Exception as exc:  # 持久化层异常不能影响识别主流程
+            logger.warning("读取模板持久化解析配置失败: template_id=%s err=%s", tid, exc)
+            return 0
+
+    def rebuild_cached_template(self, template_id: int, required_pages: int | None = None) -> bool:
+        """按持久化的解析配置重建/补全模板缓存（OMR 重启 / TTL 过期 / 多实例部署）。
+
+        识别任务在缓存 miss 或「缓存页数 < 持久化页数」时调用：逐页重放
+        ``parse_golden_template``（已缓存的页跳过），重新下载黄金模板图片并生成气泡网格，
+        合并进进程内缓存，效果与当初 HTTP 解析一致。
+
+        Args:
+            template_id: 模板 ID
+            required_pages: 期望页数；缺省时以持久化配置的页数为准
+
+        Returns:
+            True 表示缓存已可用；False 表示没有持久化配置（调用方仍按「模板未找到」处理）。
+        """
+        store = self.template_spec_store
+        if store is None:
+            return False
+        template_id = self._coerce_template_id(template_id)
+        if template_id is None:
+            return False
+        cached = self.template_store.get(template_id)
+        if cached is not None and required_pages is None:
+            # 兼容旧行为：不指定页数要求时，缓存存在即视为可用（页数完整性由调用方判断）
+            return True
+        pages = store.load_pages(template_id)
+        if not pages:
+            return False
+        cached_pages = set(getattr(cached, "page_images", None) or {})
+        missing = [
+            spec for spec in pages
+            if _as_int(spec.get("page_index", 0)) not in cached_pages
+        ]
+        need_pages = required_pages if required_pages is not None else len(pages)
+        if not missing and len(cached_pages) >= need_pages:
+            return True
+        logger.info(
+            "模板缓存不完整，按持久化解析配置补页: template_id=%s cached=%d missing=%d total=%d",
+            template_id, len(cached_pages), len(missing), len(pages),
+        )
+        for spec in (missing or pages):
+            self.parse_golden_template(spec, with_preview=False)
+        return self.template_store.get(template_id) is not None
 
     def verify_recognition_rate(self, request: dict[str, Any]) -> dict[str, Any]:
         """暂未实现."""
@@ -538,34 +653,172 @@ class OmrService:
         except (TypeError, ValueError):
             return None
 
-    def _do_recognize(self, cached, images, request):
-        """真实识别流程 (从 rpc/omr_service.py 迁移).
+    # ---------- 多页识别（HTTP /v1/recognize 与 MQ 批量识别共用） ----------
 
-        cached: CachedTemplate 实例
-        返回 (answers, abnormal). answers 是 list of dict.
+    @staticmethod
+    def _bubbles_by_page(template) -> Dict[int, List[Dict[str, Any]]]:
+        """按 page_index 归组模板气泡，返回按页码升序的 {page: bubbles}。"""
+        grouped: Dict[int, List[Dict[str, Any]]] = {}
+        for b in getattr(template, "bubbles", None) or []:
+            grouped.setdefault(_as_int(b.get("page_index", 0)), []).append(b)
+        return {page: grouped[page] for page in sorted(grouped)}
+
+    @staticmethod
+    def _bubble_entry(bubble: Dict[str, Any], page: int) -> Dict[str, Any]:
+        """构造对外输出的单气泡坐标（保留 page_index，供前端按页可视化）。"""
+        return {
+            "q": bubble.get("q"),
+            "opt": bubble.get("opt"),
+            "x": bubble.get("x"),
+            "y": bubble.get("y"),
+            "w": bubble.get("w"),
+            "h": bubble.get("h"),
+            "page_index": page,
+        }
+
+    def build_multipage_bubble_grid(self, cached) -> List[Dict[str, Any]]:
+        """构造多页气泡坐标：按页码顺序合并各页气泡并保留 page_index。
+
+        与 recognize_pages 内部的 bubble_grid 使用同一套气泡结构（同源），
+        供 recognize 返回给前端做多页可视化。
         """
-        from omr_service.engine.recognizers.standard import StandardTemplateRecognizer
-        from omr_service.engine.recognizer import RecognizeContext
+        template = getattr(cached, "standard_template", None)
+        if template is None:
+            return []
+        grouped = self._bubbles_by_page(template)
+        page_keys = sorted(getattr(cached, "page_images", None) or {}) or [0]
+        return [
+            self._bubble_entry(b, page)
+            for page in page_keys
+            for b in grouped.get(page, [])
+        ]
 
-        # 从 CachedTemplate 中取出 StandardTemplate
+    @staticmethod
+    def _build_page_template(template, page: int, page_bubbles: List[Dict[str, Any]], page_image):
+        """构造单页专用模板（浅拷贝，避免污染共享缓存）。
+
+        必须替换 .image：StandardTemplate.recognize 用 self.image 做全局 ECC 参考图
+        （engine/standard_template.py 中 cv2.findTransformECC(ref_blur, blurred, ...)），
+        否则第 2 页会拿第 1 页黄金图做对齐，导致识别错位。
+        标准答案也按该页题号裁剪，避免跨页题号互相污染。
+        """
+        page_template = copy.copy(template)
+        page_template.bubbles = page_bubbles
+        page_template.image = page_image
+        template_answers = getattr(template, "answers", None) or {}
+        page_questions = {b.get("q") for b in page_bubbles}
+        page_template.answers = (
+            {q: template_answers[q] for q in page_questions if q in template_answers}
+            if template_answers else {}
+        )
+        return page_template
+
+    def recognize_pages(self, cached, images) -> tuple[dict, list, str, int]:
+        """按 page_index 逐页识别并合并；返回 (answers_map, bubble_grid, card_flag, total)。
+
+        背景：引擎题号是整卷绝对题号（standard_template.py: qn = start_q + qi），
+        page_index 只挂在气泡上；模板缓存把多页气泡合并进同一个 standard_template，
+        page_images 按页码保存各页黄金参考图。若直接用合并后的全部气泡在第 1 页图上
+        采样，第 2 页题号会答串、第 1 页结果被污染（"多页答题卡只识别第一页"缺陷）。
+        因此这里按页拆开：每页只给本页气泡 + 本页黄金参考图，识别后按题号合并。
+
+        返回：
+        - answers_map: {题号: {"answer": str|None, "status": str, "correct": bool|None}}
+        - bubble_grid: 各页气泡坐标合并结果（保留 page_index）
+        - card_flag: 卡片级异常标记（多页取最强：invalid_image > abnormal > suspicious_blank），
+          无异常为空串；保留细粒度标记供 MQ 结果原样透传给 Java 端
+        - total: 各页识别题目数之和
+
+        跨页同题号视为模板配置错误，直接抛 InvalidRequestError，绝不静默覆盖。
+        """
+        from omr_service.engine.recognizer import RecognizeContext
+        from omr_service.engine.recognizers.standard import StandardTemplateRecognizer
+
         template = getattr(cached, "standard_template", None)
         if template is None or not hasattr(template, "recognize"):
             logger.error("CachedTemplate 中无 StandardTemplate: %s", type(cached))
-            return [], False
+            return {}, [], "", 0
 
-        # 把模板里缓存的 standard_answers 注入到 context
-        ctx = RecognizeContext(
-            standard_answers=getattr(template, "answers", {}) or {},
-            column_boxes=[],
+        page_images = getattr(cached, "page_images", None) or {}
+        # 页码顺序：以缓存中的页码升序为准；无页码缓存时按图片顺序（兼容单页模板）
+        page_keys = sorted(page_images.keys()) or [0]
+        grouped = self._bubbles_by_page(template)
+
+        answers_map: Dict[Any, Dict[str, Any]] = {}
+        bubble_grid: List[Dict[str, Any]] = []
+        question_page: Dict[Any, int] = {}
+        duplicate_questions: List[Any] = []
+        page_flags: List[str] = []
+        total = 0
+
+        image_list = images if isinstance(images, (list, tuple)) else [images]
+        for idx, image in enumerate(image_list):
+            # 第 i 张图对应 page_keys[i]，图片数超出页码数时回退为 i
+            page = page_keys[idx] if idx < len(page_keys) else idx
+            page_bubbles = grouped.get(page, [])
+            if not page_bubbles:
+                # 兼容"某页只有个人信息/主观题"的模板：该页无选择题气泡，跳过但不算失败
+                logger.warning("第 %d 页无气泡配置，跳过识别", page + 1)
+                continue
+
+            # 本页黄金参考图（numpy 数组不能用 `or` 判空，必须显式 None 判断）
+            page_image = page_images.get(page)
+            if page_image is None:
+                page_image = getattr(template, "image", None)
+            page_template = self._build_page_template(template, page, page_bubbles, page_image)
+            recognizer = StandardTemplateRecognizer(standard_template=page_template)
+            # 标准答案按该页题号注入，保证 correct 只与该页标准答案比对
+            ctx = RecognizeContext(standard_answers=page_template.answers, column_boxes=[])
+            result = recognizer.recognize(image, ctx)
+
+            for q, info in (result.answers or {}).items():
+                # 同一题号出现在不同页 → 模板题号跨页重复，记录后统一报错
+                if q in answers_map and question_page.get(q) != page:
+                    duplicate_questions.append(q)
+                question_page.setdefault(q, page)
+                answers_map[q] = info
+
+            bubble_grid.extend(self._bubble_entry(b, page) for b in page_bubbles)
+            # 卡片级标记逐页收集：invalid_image（空图/退化小图）该页不贡献任何答案，
+            # 若仍按"正常"返回会让缺题被当成识别成功的干净结果
+            if result.card_flag:
+                page_flags.append(str(result.card_flag))
+            total += _as_int(getattr(result, "total", 0))
+
+        if duplicate_questions:
+            labels = ",".join(f"Q{q}" for q in sorted(set(duplicate_questions), key=str))
+            logger.error("模板题号跨页重复：%s", labels)
+            raise InvalidRequestError(
+                f"模板题号跨页重复：{labels}，请把题号改为整卷唯一后重新解析模板"
+            )
+
+        # 多页取最强标记（invalid_image > abnormal > suspicious_blank），保留细粒度供下游区分
+        card_flag = ""
+        for candidate in ("invalid_image", "abnormal", "suspicious_blank"):
+            if candidate in page_flags:
+                card_flag = candidate
+                break
+
+        logger.info(
+            "多页识别完成: pages=%d questions=%d card_flag=%s",
+            len(image_list), len(answers_map), card_flag or "-",
         )
-        recognizer = StandardTemplateRecognizer(standard_template=template)
-        image = images[0] if isinstance(images, list) else images
-        result = recognizer.recognize(image, ctx)
+        return answers_map, bubble_grid, card_flag, total
+
+    def _do_recognize(self, cached, images, request):
+        """真实识别流程：按页码逐页识别后合并（多页答题卡修复，HTTP / MQ 共用）。
+
+        cached: CachedTemplate 实例
+        返回 (answers, abnormal)。answers 是 list of dict，字段与 Java 端
+        OmrResult.QuestionAnswer 对齐（不新增字段，避免反序列化问题）。
+        abnormal 由各页 card_flag 汇总（任一页异常即为 True）。
+        """
+        answers_map, _bubble_grid, card_flag, _total = self.recognize_pages(cached, images)
+        abnormal = bool(card_flag)
 
         # answers: {q: {answer, status, correct}} -> list[dict]
         answers = []
-        abnormal = result.card_flag in ("abnormal", "suspicious_blank")
-        for q, info in result.answers.items():
+        for q, info in answers_map.items():
             answers.append({
                 "question_no": q,
                 "selected": [info["answer"]] if info.get("answer") else [],
@@ -615,10 +868,13 @@ class OmrService:
                      len(answers),
                      sum(1 for a in answers if a["status"] == "filled"))
         # bubbles: 带坐标信息的气泡列表
+        # page_index 必须透传：模板解析响应与识别响应共用同一气泡结构，
+        # 缺省回退 0 会让多页模板解析结果丢失页码（Java 端按 page_index 按页渲染）。
         bubble_grid = [
             {
                 "q": b["q"], "opt": b["opt"],
                 "x": b["x"], "y": b["y"], "w": b["w"], "h": b["h"],
+                "page_index": _as_int(b.get("page_index", 0)),
             }
             for b in st.bubbles
         ]

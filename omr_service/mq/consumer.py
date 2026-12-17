@@ -45,6 +45,15 @@ class MqConsumer:
         self._stop_event = threading.Event()
         self._inflight_lock = threading.Lock()
         self._inflight = 0
+        # 未完成处理（异常/超时）的消息重投计数：超过上限后放弃并 ack，避免 PEL 无限重放
+        self._attempts: Dict[str, int] = {}
+        self._attempt_lock = threading.Lock()
+        try:
+            self._max_unhandled_attempts = max(3, int(getattr(cfg, "omr_max_retry", 3)) + 2)
+        except (TypeError, ValueError):
+            self._max_unhandled_attempts = 5
+        # PEL 重试：空闲超过该毫秒数的未确认消息视为「上次处理没走完」，重新认领处理
+        self._pending_retry_idle_ms = 5000
 
     def start(self):
         """在独立线程中启动消费者"""
@@ -140,33 +149,42 @@ class MqConsumer:
             time.sleep(0.1)
 
     def _process_pending(self, r):
-        """处理 pending 消息（未确认的旧消息）"""
+        """重试本消费者 PEL 中空闲超过 5 秒的未确认消息。
+
+        注意不能把某条 pending 消息的 id 直接传给 XREADGROUP：Redis 只返回该 id
+        **之后**的消息，真正要重试的那条永远读不到（历史 bug：最老的一条卡死在 PEL
+        里，后面的消息却被反复重放，同一任务每 2 秒产出一条结果）。
+        正确做法是用 XPENDING 选出空闲超时的 id，再用 XCLAIM 取回消息体。
+        """
         try:
+            # 取足够多条目：最老的若干条可能仍在处理中（idle 很小），不能让它们挡住后面的
+            count = max(1, self.cfg.omr_max_inflight + self.cfg.omr_batch_size)
             pending = r.xpending_range(
                 self.cfg.redis_job_stream,
                 self.cfg.redis_consumer_group,
                 min="-",
                 max="+",
-                count=1,
+                count=count,
                 consumername=self.cfg.redis_consumer_name,
             )
             if not pending:
                 return
-            # 只处理空闲超过 5 秒的消息，避免与当前正在处理的消息冲突
-            msg_id = pending[0]["message_id"]
-            idle_ms = pending[0].get("time_since_delivered", 0)
-            if idle_ms < 5000:
+            idle_ids = [
+                item["message_id"]
+                for item in pending
+                if item.get("time_since_delivered", 0) >= self._pending_retry_idle_ms
+            ]
+            if not idle_ids:
                 return
-            msgs = r.xreadgroup(
-                groupname=self.cfg.redis_consumer_group,
-                consumername=self.cfg.redis_consumer_name,
-                streams={self.cfg.redis_job_stream: msg_id},
-                count=1,
-                block=1000,
+            claimed = r.xclaim(
+                self.cfg.redis_job_stream,
+                self.cfg.redis_consumer_group,
+                self.cfg.redis_consumer_name,
+                self._pending_retry_idle_ms,
+                idle_ids,
             )
-            if msgs:
-                for stream_name, entries in msgs:
-                    self._process_batch(r, entries)
+            if claimed:
+                self._process_batch(r, [(msg_id, fields) for msg_id, fields in claimed])
         except Exception as e:
             logger.warning("处理 pending 消息失败: %s", e)
 
@@ -175,7 +193,7 @@ class MqConsumer:
         r,
         entries: List[Tuple[str, Dict[str, str]]],
     ):
-        """并发处理一批消息，成功则 ack，失败保留 pending"""
+        """并发处理一批消息：处理完即 ack（成败都 ack），只有处理本身异常/超时才保留 pending。"""
         jobs: List[Tuple[str, Dict[str, Any]]] = []
         for msg_id, fields in entries:
             try:
@@ -207,29 +225,57 @@ class MqConsumer:
 
         for msg_id, future in futures:
             try:
-                success = future.result(timeout=self.cfg.omr_single_task_timeout_sec)
-                if success:
+                handled = future.result(timeout=self.cfg.omr_single_task_timeout_sec)
+                if handled:
+                    # 业务结果（成功 / 永久失败 / 已重新入队重试副本）已处理完，必须 ack：
+                    # 否则消息留在 PEL 被无限重放，每轮都重复发结果（历史 bug：模板未找到时
+                    # 同一任务每 2 秒产生一条失败结果，日志与结果流被刷爆）。
                     self._ack(r, msg_id)
-                # 失败不 ack，保留 pending；job_handler 已负责重试/死信
+                    self._drop_attempt(msg_id)
+                else:
+                    self._on_unhandled(r, msg_id)
             except Exception as e:
                 logger.error("[mq] 任务执行异常或超时: %s", e)
-                # 超时也不 ack，等待 pending 重试
+                self._on_unhandled(r, msg_id)
+
+    def _on_unhandled(self, r, msg_id: str):
+        """处理本身失败（异常/超时）：保留 pending 供下一轮重试，连续超过上限后放弃并 ack。"""
+        with self._attempt_lock:
+            attempts = self._attempts.get(msg_id, 0) + 1
+            self._attempts[msg_id] = attempts
+        if attempts <= self._max_unhandled_attempts:
+            return
+        logger.error(
+            "[mq] 消息连续 %d 次未能处理，放弃并确认，避免 PEL 死循环: msg_id=%s",
+            attempts, msg_id,
+        )
+        self._ack(r, msg_id)
+        self._drop_attempt(msg_id)
+
+    def _drop_attempt(self, msg_id: str) -> None:
+        with self._attempt_lock:
+            self._attempts.pop(msg_id, None)
 
     def _decrement_inflight(self):
         with self._inflight_lock:
             self._inflight = max(0, self._inflight - 1)
 
     def _handle_one(self, msg_id: str, job: Dict[str, Any]) -> bool:
-        """在 worker 线程中处理单条任务"""
+        """在 worker 线程中处理单条任务。
+
+        Returns:
+            True 表示「已处理完」：识别成功、永久失败（code 4/5/6）或已重新入队重试副本，
+            调用方都应 ack 原消息；False 表示处理本身异常，保留 pending 等下一轮。
+        """
         try:
             job_type = job.get("job_type", "")
             if job_type == "parse_golden_template":
                 logger.info("[mq] 收到黄金模板解析任务: %s", job.get("job_id"))
-                result = self._handler.handle_parse_golden_template(job)
+                self._handler.handle_parse_golden_template(job)
             else:
                 logger.info("[mq] 收到任务: %s", job.get("task_id"))
-                result = self._handler.handle_single_task(job)
-            return result.get("success", False) or result.get("retrying", False)
+                self._handler.handle_single_task(job)
+            return True
         except Exception as e:
             logger.exception("[mq] 任务处理失败: %s", e)
             return False
@@ -268,6 +314,10 @@ def start_consumer_thread(
     cfg.redis_port = settings.redis_port
     cfg.redis_db = settings.redis_db
     cfg.redis_password = settings.redis_password
+    # Sentinel 高可用：主从切换后消费者必须能自动跟随新主库，否则会写只读副本报 ReadOnlyError
+    cfg.redis_sentinel_master = getattr(settings, "redis_sentinel_master", "") or ""
+    cfg.redis_sentinel_nodes = getattr(settings, "redis_sentinel_nodes", "") or ""
+    cfg.redis_sentinel_password = getattr(settings, "redis_sentinel_password", "") or ""
     cfg.redis_job_stream = settings.redis_stream_job
     cfg.redis_consumer_group = settings.redis_consumer_group
     cfg.redis_consumer_name = settings.redis_consumer_name

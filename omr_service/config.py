@@ -49,6 +49,10 @@ class OmrConfig:
     redis_host: str = "127.0.0.1"
     redis_port: int = 6379
     redis_password: Optional[str] = None
+    redis_sentinel_master: str = ""
+    redis_sentinel_nodes: str = ""
+    # 哨兵节点自身密码（哨兵启用 requirepass 时配置；与数据节点密码分开）
+    redis_sentinel_password: str = ""
     redis_db: int = 1
     redis_timeout: int = 10
     redis_ssl: bool = False
@@ -155,6 +159,9 @@ class OmrConfig:
             redis_ssl=_get("redis.ssl", "REDIS_SSL", False, lambda x: str(x).lower() in ("true", "1", "yes")),
             redis_job_stream=_get("redis.job_stream", "REDIS_JOB_STREAM", "omr:batch:job"),
             redis_result_stream=_get("redis.result_stream", "REDIS_RESULT_STREAM", "omr:batch:result"),
+            redis_sentinel_master=_get("redis.sentinel_master", "REDIS_SENTINEL_MASTER", ""),
+            redis_sentinel_nodes=_get("redis.sentinel_nodes", "REDIS_SENTINEL_NODES", ""),
+            redis_sentinel_password=_get("redis.sentinel_password", "REDIS_SENTINEL_PASSWORD", ""),
             redis_consumer_group=_get("redis.consumer_group", "REDIS_CONSUMER_GROUP", "omr-service"),
             redis_consumer_name=_get("redis.consumer_name", "REDIS_CONSUMER_NAME", "consumer-1"),
             image_timeout=_get("image_timeout", "OMR_IMAGE_TIMEOUT", 30, int),
@@ -235,6 +242,9 @@ class OmrSettings(BaseSettings):
     nacos_data_id: str = "omr-service.yaml"
     nacos_service_name: str = "omr-service"
     nacos_ip: str = ""
+    # 集群名：必须与 Java 侧一致（DEFAULT），否则 Spring Cloud Alibaba 的 DiscoveryClient
+    # 按 clusterName=DEFAULT 过滤会把本实例过滤掉（SBA/网关都发现不到）
+    nacos_cluster: str = "DEFAULT"
 
     # Redis
     redis_enabled: bool = True
@@ -242,6 +252,11 @@ class OmrSettings(BaseSettings):
     redis_port: int = 6379
     redis_db: int = 1
     redis_password: str = ""
+    # Redis Sentinel 高可用：两者都配置时走哨兵模式（生产环境），否则回退直连 host:port
+    redis_sentinel_master: str = ""
+    redis_sentinel_nodes: str = ""
+    # 哨兵节点自身密码（哨兵启用 requirepass 时配置，默认空）
+    redis_sentinel_password: str = ""
     redis_stream_job: str = "omr:batch:job"
     redis_stream_result: str = "omr:batch:result"
     redis_result_hash_prefix: str = "omr:batch:result:hash"
@@ -272,10 +287,16 @@ class OmrSettings(BaseSettings):
 
     # OMR 内部
     template_ttl_seconds: int = 3600
+    # 模板解析配置（Redis）保留时长：内存缓存丢失时据此重建，默认 7 天。
+    # 0 表示不过期（不推荐：模板删除后配置会残留）。
+    template_spec_ttl_seconds: int = 7 * 24 * 3600
+    template_spec_key_prefix: str = "omr:template:spec"
     image_timeout: int = 30
     image_max_bytes: int = 50 * 1024 * 1024
     crop_output_dir: str = "./output"
     crop_base_url: str = ""
+    # 本地裁图保留天数，0 表示不清理；MinIO 副本不受此任务影响
+    crop_retention_days: int = 30
 
     # 兼容期
     legacy_dubbo_port: Optional[int] = None

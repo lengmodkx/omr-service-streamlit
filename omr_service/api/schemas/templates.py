@@ -18,6 +18,12 @@ class ColumnConfig(BaseModel):
     question_count: int | None = Field(default=None, alias="questionCount")
     question_type: str | None = Field(default=None, alias="questionType")
     options_per_question: int | None = Field(default=4, alias="optionsPerQuestion")
+    # 选项方向：x=选项横排 A→D（默认）；y=选项竖排 A↓D（多列题时沿 y 轴逐项排列）
+    # Java 端发 camelCase，MQ/脚本可能发 snake_case；populate_by_name=True 两者都接收。
+    # 必须在请求模型显式声明，否则 Pydantic 会忽略未知字段，导致配置丢失、引擎永远按默认 x 处理。
+    option_axis: str | None = Field(default=None, alias="optionAxis")
+    # 题号顺序：True=倒序（题号沿题目轴反向排列）
+    reverse_q: bool | None = Field(default=None, alias="reverseQ")
 
     # 兼容字段:直接传 x1/y1/x2/y2
     x1: int | None = None
@@ -59,14 +65,19 @@ class AnswerEntry(BaseModel):
 
 
 class BubbleGrid(BaseModel):
-    """气泡坐标（前端预览）"""
+    """气泡坐标（前端预览）
+
+    对外输出统一使用 snake_case 的 page_index（与 recognize.py 的 BubblePoint 一致，
+    Java 端 OmrHttpClient 也是按 page_index 读取），避免响应经 alias 序列化成
+    pageIndex 后前端/Java 取不到页码、多页气泡页码全部丢失。
+    """
     q: int
     opt: str
     x: int
     y: int
     w: int
     h: int
-    page_index: int | None = Field(default=0, alias="pageIndex")
+    page_index: int = 0
 
 
 class PersonalInfoEntry(BaseModel):
